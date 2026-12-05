@@ -91,10 +91,15 @@ def _diagnostic_reason(value):
     return None
 
 
+_QUEUE_HOL_WARNING = re.compile(r"^(?:Queue head-of-line blocked|Quota queue HoL-blocked\b[^|]*)$")
+
+
 def _diagnostic(value, fallback, *, secret=None):
     # Publish only fixed messages. SSH and adapter output can contain credentials and paths.
     if not view.safe_text(value, secret=secret):
         return None
+    if fallback == "GPU probe reported a warning" and isinstance(value, str) and _QUEUE_HOL_WARNING.fullmatch(value.strip()):
+        return "Queue head-of-line blocked"
     reason = _diagnostic_reason(value) if fallback == "GPU probe failed" else None
     return view.safe_text(f"{fallback} ({reason})" if reason else fallback, secret=secret)
 
@@ -201,6 +206,9 @@ def _host_inventory(host_id, config, records, tasks, ssh_leases, secret):
                 source=source, probed_at=capacity.get("probed_at"), last_attempt_at=status.get("last_attempt_at"),
                 node_gpu_histogram=capacity.get("node_gpu_histogram"), gpus=gpus,
                 disk_free_gb=capacity.get("disk_free_gb"),
+                physical_free_pods=capacity.get("physical_free_pods"),
+                queue_head_blocked=capacity.get("queue_head_blocked"),
+                queue_head_pods=capacity.get("queue_head_pods"),
                 warning=_diagnostic(status.get("warning"), "GPU probe reported a warning", secret=secret),
                 error=_diagnostic(status.get("error"), "GPU probe failed", secret=secret),
                 error_reason=_diagnostic_reason(status.get("error")))

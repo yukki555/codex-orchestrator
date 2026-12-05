@@ -364,11 +364,19 @@ class MonitorHTTPTests(TempDirTestCase):
             (directory / "dispatch_runs.json").write_text(json.dumps({"runs": {
                 "private-run": {"run_dir": str(run), "workspace_root": str(run)},
             }}))
-            summary = {"controller_alive": True, "host_gpu_summary": {"compute": {
-                "ok": True, "probed_at": 100, "last_attempt_at": 100,
-                "warning": f"password=hidden {TOKEN} cat {run}/private.log",
-                "free_gpu_ids": [1], "gpus": [{"index": 0}, {"index": 1}],
-            }}, "active_tasks": [{"id": "private-task", "host": "compute", "state": "running",
+            summary = {"controller_alive": True, "host_gpu_summary": {
+                "batch": {
+                    "backend": "batch_cli", "ok": True, "probed_at": 100, "last_attempt_at": 100,
+                    "free_pods": 0, "total_pods": 43, "pod_gpu": 16, "total_gpus": 688, "free_gpus": 76,
+                    "physical_free_pods": 3, "queue_head_blocked": True, "queue_head_pods": 4,
+                    "warning": "Quota queue HoL-blocked by secret-job-123 (4 pods, priority 9, queued since 2026-12-04T14:27:51Z); 3 physical pods idle",
+                },
+                "compute": {
+                    "ok": True, "probed_at": 100, "last_attempt_at": 100,
+                    "warning": f"password=hidden {TOKEN} cat {run}/private.log",
+                    "free_gpu_ids": [1], "gpus": [{"index": 0}, {"index": 1}],
+                },
+            }, "active_tasks": [{"id": "private-task", "host": "compute", "state": "running",
                                   "external_job_id": "private-job", "last_log_line": "private-log"}]}
             (run / "summary.json").write_text(json.dumps(summary))
             (directory / "dispatch_leases.json").write_text(json.dumps({"hosts": {
@@ -376,10 +384,13 @@ class MonitorHTTPTests(TempDirTestCase):
             }}))
             payload, headers = self.json("/api/gpu")
             self.assertEqual([row["host_id"] for row in payload["hosts"]], ["batch", "compute"])
-            compute = payload["hosts"][1]
+            batch, compute = payload["hosts"]
+            self.assertEqual((batch["warning"], batch["queue_head_blocked"], batch["queue_head_pods"],
+                              batch["physical_free_pods"]), ("Queue head-of-line blocked", True, 4, 3))
+            self.assertEqual(compute["warning"], "GPU probe reported a warning")
             self.assertEqual((compute["source"], compute["total_gpus"], compute["free_gpus"],
                               compute["leased_gpus"]), ("live_dispatch", 2, 1, 1))
-            for hidden in (str(run), "private-task", "private-job", "private-log", "hidden", TOKEN, "cat "):
+            for hidden in (str(run), "private-task", "private-job", "private-log", "secret-job-123", "hidden", TOKEN, "cat "):
                 self.assertNotIn(hidden, json.dumps(payload))
             summary["active_tasks"][0]["last_log_line"] = "new private output"
             (run / "summary.json").write_text(json.dumps(summary))

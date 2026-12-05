@@ -295,6 +295,7 @@ def batch_capacity(capacity, leased=None):
         result["free_gpus"] = free
     return dict(result, node_gpu_histogram=histogram, leased_gpus=leased,
                 external_busy_gpus=external_busy_gpus(result["total_gpus"], result["free_gpus"], leased),
+                physical_free_pods=integer(capacity.get("physical_free_pods")),
                 queue_head_blocked=bool(capacity["queue_head_blocked"]) if "queue_head_blocked" in capacity else None,
                 queue_head_job_id=safe_text(capacity.get("queue_head_job_id")),
                 queue_head_pods=integer(capacity.get("queue_head_pods")))
@@ -312,10 +313,14 @@ def host_fields(host, *, secret=None):
         "free_pods": number(capacity.get("free_pods")),
     }
     reachable = host.get("ok", host.get("reachable"))
+    blocked = host.get("queue_head_blocked", fallback.get("queue_head_blocked"))
     return {
         **{key: safe_text(host.get(key), secret=secret)
            for key in ("backend", "accelerator", "state", "warning", "error")},
         **{key: number(host.get(key, fallback.get(key))) for key in CAPACITY_FIELDS},
+        "physical_free_pods": integer(host.get("physical_free_pods", fallback.get("physical_free_pods"))),
+        "queue_head_blocked": blocked if type(blocked) is bool else None,
+        "queue_head_pods": integer(host.get("queue_head_pods", fallback.get("queue_head_pods"))),
         "node_gpu_histogram": gpu_histogram(host.get("node_gpu_histogram", capacity.get("node_gpu_histogram"))),
         "reachable": reachable if type(reachable) is bool else None,
         "disk_free_gb": number(host.get("disk_free_gb")),

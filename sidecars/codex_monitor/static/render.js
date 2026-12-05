@@ -1427,8 +1427,13 @@ window.CodexMonitorRender = (() => {
     const parts = [];
     if (backend === "batch_cli") {
       if (free_pods != null) {
-        parts.push(`${free_pods} 整Pod`);
-        const fragmented = free_gpus != null && pod_gpu > 0 ? free_gpus - free_pods * pod_gpu : 0;
+        const physPods = host.physical_free_pods ?? free_pods;
+        if (host.queue_head_blocked && physPods > free_pods) {
+          parts.push(`${free_pods} 可调度（${physPods} 空Pod被队头阻塞）`);
+        } else {
+          parts.push(`${free_pods} 整Pod`);
+        }
+        const fragmented = free_gpus != null && pod_gpu > 0 ? free_gpus - physPods * pod_gpu : 0;
         if (fragmented > 0) parts.push(`${fragmented} 碎片`);
       }
       if (leased_gpus > 0) parts.push(`已租 ${leased_gpus}`);
@@ -1481,7 +1486,14 @@ window.CodexMonitorRender = (() => {
     telemetry.replaceChildren(el("div", "dispatch-meta", meta.filter(Boolean).join(" · ")));
     if (chips.childElementCount) telemetry.append(chips);
     if (host.error || host.warning) {
-      const alert = el("div", "dispatch-alert", host.error || host.warning);
+      let alertText = host.error || host.warning;
+      if (!host.error && host.queue_head_blocked && host.warning === "Queue head-of-line blocked") {
+        const physPods = host.physical_free_pods ?? host.free_pods;
+        const headDetail = host.queue_head_pods != null ? `队头外部作业需 ${host.queue_head_pods} Pod` : "队头外部作业占位";
+        const idleDetail = physPods != null ? `，${physPods} 台物理空节点暂不可调度` : "";
+        alertText = `队列队头阻塞：${headDetail}${idleDetail}`;
+      }
+      const alert = el("div", "dispatch-alert", alertText);
       alert.dataset.tone = host.error ? "bad" : "warm";
       telemetry.append(alert);
     }
