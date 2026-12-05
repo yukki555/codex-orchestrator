@@ -340,12 +340,26 @@ class BatchCliBackend:
                     or (mtime is not None and (type(mtime) not in (int, float) or not math.isfinite(mtime)))
                     or (attempt is not None and type(attempt) is not int)):
                 raise ValueError
+            telemetry = {}
+            for key in ("gpu_utilization_pct", "telemetry_at", "progress_mtime", "running_started_at"):
+                value = entry.get(key)
+                if value is not None and (
+                    type(value) not in (int, float) or value < 0
+                    or (type(value) is float and not math.isfinite(value))
+                ):
+                    raise ValueError(f"Invalid attempt {key}")
+                telemetry[key] = value
+            for key in ("gpu_memory_used_mb", "progress_bytes"):
+                value = entry.get(key)
+                if value is not None and (type(value) is not int or value < 0):
+                    raise ValueError(f"Invalid attempt {key}")
+                telemetry[key] = value
             attempts[task_id] = AttemptProbeStatus(
                 pgid_alive=state in ("queued", "running"),
                 done_payload=None if exit_code is None else {"exit_code": exit_code},
                 done_markers_present=bool(entry.get("done_markers_present", state == "succeeded")),
                 log_tail=redact_secrets(tail), attempt=attempt, log_size=size, log_mtime=mtime,
-                job_state=state,
+                job_state=state, **telemetry,
             )
         return attempts
 

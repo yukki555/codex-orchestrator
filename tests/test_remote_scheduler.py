@@ -94,11 +94,23 @@ class ConfigAndSchemaTests(SimulatedDispatchTestBase):
 
     def test_resilience_fields_inherit_and_validate_bounds(self):
         manifest = DispatchManifest.from_dict({
-            "defaults": {"log_stall_grace_s": 8, "max_drain_wait_s": 5},
+            "defaults": {"log_stall_grace_s": 8, "max_drain_wait_s": 5, "stall_policy": "warn",
+                         "progress_paths": ["metrics.jsonl"], "queue_timeout_s": 20},
             "tasks": [{"id": "a", "cmd": "true"},
-                      {"id": "b", "cmd": "true", "log_stall_grace_s": None, "max_drain_wait_s": 1}],
+                      {"id": "b", "cmd": "true", "log_stall_grace_s": None, "max_drain_wait_s": 1,
+                       "stall_policy": "safe", "progress_paths": [], "queue_timeout_s": None}],
         })
         self.assertEqual([(t.log_stall_grace_s, t.max_drain_wait_s) for t in manifest.tasks], [(8, 5), (None, 1)])
+        self.assertEqual([(t.stall_policy, t.progress_paths, t.queue_timeout_s) for t in manifest.tasks],
+                         [("warn", ("metrics.jsonl",), 20), ("safe", (), None)])
+        for key, invalid_values in (
+            ("stall_policy", ("error", None, True)),
+            ("progress_paths", ("metrics", None, [""], [3], ["metrics\0.jsonl"])),
+            ("queue_timeout_s", (True, 0, -1, 1.0, "1")),
+        ):
+            for value in invalid_values:
+                with self.subTest(key=key, value=value), self.assertRaises(ConfigError):
+                    TaskSpec("a", "true", **{key: value})
         for key, value in (("yield_max_busy_gpus", 0), ("gpu_cooldown_s", -1), ("max_drain_wait_s", 0),
                            ("backend", "custom"), ("backend_config", [])):
             with self.subTest(key=key), self.assertRaises(ValidationError):
@@ -449,18 +461,151 @@ class SchedulerCoreTests(SchedulerTestBase):
 
     def test_batch_unknown_utilization_uses_log_stall_grace(self):
         batch = HostConfig("batch", work_root="/batch", backend="batch_cli")
-        task = TaskSpec("work", "true", stall_timeout_s=5, log_stall_grace_s=30)
-        cluster, manifest, specs, state = self.runtime([batch], [task])
         slot = GpuSlotSnapshot(0, utilization_pct=None)
-        reconcile_host_probe(state, cluster, specs, HostProbeSnapshot("batch", True, gpus=[slot]), 0)
-        assignments, _ = plan_dispatches(state, cluster, manifest, 0)
-        mark_dispatch_started(state, assignments[0], 0, external_job_id="job/work")
         snapshot = HostProbeSnapshot("batch", True, gpus=[slot],
                                      attempts={"work": AttemptProbeStatus(pgid_alive=True, job_state="running")})
-        self.assertEqual(reconcile_host_probe(state, cluster, specs, snapshot, 29)[0], [])
-        preempts, _, events = reconcile_host_probe(state, cluster, specs, snapshot, 30)
-        self.assertEqual([action.reason for action in preempts], ["stall_timeout"])
-        self.assertTrue(any(event.kind == "task_stall_timeout" for event in events))
+        for policy in (None, "kill_spin", "strict", "warn"):
+            with self.subTest(policy=policy):
+                task = TaskSpec("work", "true", stall_timeout_s=5, log_stall_grace_s=30,
+                                **({"stall_policy": policy} if policy else {}))
+                cluster, manifest, specs, state = self.runtime([batch], [task])
+                reconcile_host_probe(state, cluster, specs, HostProbeSnapshot("batch", True, gpus=[slot]), 0)
+                assignments, _ = plan_dispatches(state, cluster, manifest, 0)
+                mark_dispatch_started(state, assignments[0], 0, external_job_id="job/work")
+                self.assertEqual(reconcile_host_probe(state, cluster, specs, snapshot, 29), ([], [], []))
+                preempts, _, events = reconcile_host_probe(state, cluster, specs, snapshot, 30)
+                self.assertEqual([action.reason for action in preempts], ["stall_timeout"] if policy == "strict" else [])
+                self.assertEqual(events[0].kind, "task_stall_timeout" if policy == "strict" else "task_stall_warning")
+                self.assertEqual(events[0].details["stall_reason"], "log_stall_unknown_gpu_utilization")
+
+    def test_batch_observations_override_virtual_utilization_and_track_progress(self):
+        batch = HostConfig("batch", work_root="/batch", backend="batch_cli")
+        for gpu_ids in ([0], []):
+            with self.subTest(gpu_ids=gpu_ids):
+                task = TaskSpec("work", "true", stall_timeout_s=5)
+                cluster, _, specs, state = self.runtime([batch], [task])
+                runtime = state.tasks["work"]
+                runtime.state = "running"
+                attempt = TaskAttempt(1, "batch", gpu_ids, "/out", "/attempt", 0, external_job_id="job/work")
+                runtime.attempts.append(attempt)
+
+                def observe(now, util=100, **fields):
+                    status = AttemptProbeStatus(True, job_state="running", gpu_utilization_pct=util,
+                                                telemetry_at=now, **fields)
+                    return reconcile_host_probe(state, cluster, specs, HostProbeSnapshot(
+                        "batch", True, gpus=[GpuSlotSnapshot(0, utilization_pct=None)], attempts={"work": status},
+                    ), now)
+
+                self.assertEqual(observe(1, progress_mtime=0, progress_bytes=10), ([], [], []))
+                self.assertEqual(attempt.last_log_change_at, 0)
+                for now, mtime, size, silence_since in ((9, 8, 10, 9), (17, 0, 0, 9),
+                                                       (18, 7, 9, 9), (19, 8, 11, 19)):
+                    self.assertEqual(observe(now, progress_mtime=mtime, progress_bytes=size), ([], [], []))
+                    self.assertEqual(attempt.last_log_change_at, silence_since)
+                self.assertEqual((attempt.last_progress_mtime, attempt.last_progress_bytes), (8, 11))
+                self.assertEqual((attempt.last_gpu_utilization_pct, attempt.last_telemetry_at), (100, 19))
+                kills, _, events = observe(24, util=0)
+                self.assertEqual([kill.reason for kill in kills], ["stall_timeout"])
+                self.assertEqual(events[0].details["stall_reason"], "log_and_gpu_idle")
+
+    def test_stall_warnings_rate_limit_and_clear_on_log_or_progress(self):
+        batch = HostConfig("batch", work_root="/batch", backend="batch_cli")
+        task = TaskSpec("work", "true", stall_timeout_s=5)
+        cluster, _, specs, state = self.runtime([batch], [task])
+        runtime = state.tasks["work"]
+        runtime.state = "running"
+        attempt = TaskAttempt(1, "batch", [], "/out", "/attempt", 0, external_job_id="job/work")
+        runtime.attempts.append(attempt)
+
+        def observe(now, **fields):
+            kills, _, events = reconcile_host_probe(state, cluster, specs, HostProbeSnapshot(
+                "batch", True, attempts={"work": AttemptProbeStatus(True, job_state="running", **fields)},
+            ), now)
+            self.assertEqual(kills, [])
+            return events
+
+        self.assertEqual(observe(10)[0].details, {
+            "attempt": 1, "stall_timeout_s": 5, "idle_s": 10,
+            "stall_reason": "log_stall_unknown_gpu_utilization", "stall_policy": "safe",
+            "gpu_utilization_pct": None,
+        })
+        self.assertEqual(observe(309), [])
+        self.assertEqual(observe(310)[0].kind, "task_stall_warning")
+        self.assertEqual(observe(311, gpu_utilization_pct=100)[0].details["stall_reason"], "gpu_spin_no_log")
+        self.assertEqual(observe(312, log_size=1), [])
+        self.assertEqual((attempt.stall_warning_reason, attempt.last_stall_warning_at), (None, None))
+        self.assertEqual(observe(322, log_size=1, progress_bytes=4)[0].kind, "task_stall_warning")
+        self.assertEqual(observe(323, log_size=1, progress_bytes=5), [])
+        self.assertEqual((attempt.stall_warning_reason, attempt.last_stall_warning_at), (None, None))
+        self.assertEqual(attempt.last_log_change_at, 323)
+
+    def test_queued_timeouts_and_running_start(self):
+        batch = HostConfig("batch", work_root="/batch", backend="batch_cli")
+        for queue_timeout, reported_start, expected_start in ((None, None, 32), (None, 28, 28), (20, None, None)):
+            with self.subTest(queue_timeout=queue_timeout, reported_start=reported_start):
+                task = TaskSpec("work", "true", timeout_s=5, stall_timeout_s=1, queue_timeout_s=queue_timeout)
+                cluster, _, specs, state = self.runtime([batch], [task])
+                runtime = state.tasks["work"]
+                runtime.state = "running"
+                attempt = TaskAttempt(1, "batch", [], "/out", "/attempt", 0, external_job_id="job/work")
+                runtime.attempts.append(attempt)
+
+                def observe(now, job_state, **options):
+                    status = AttemptProbeStatus(pgid_alive=job_state in ("queued", "running"),
+                                                job_state=job_state, **options)
+                    return reconcile_host_probe(state, cluster, specs, HostProbeSnapshot(
+                        "batch", True, attempts={"work": status},
+                    ), now)
+
+                self.assertEqual(observe(20, "queued", running_started_at=1), ([], [], []))
+                self.assertIsNone(attempt.running_started_at)
+                kills, _, events = observe(31, "queued")
+                if queue_timeout is not None:
+                    self.assertEqual([action.reason for action in kills], ["queue_timeout"])
+                    self.assertEqual(events[0].kind, "task_queue_timeout")
+                    self.assertEqual(attempt.state, "cancelling")
+                    _, _, events = observe(32, "cancelled", done_payload={"exit_code": 143})
+                    self.assertEqual(events[0].details["reason"], "queue_timeout")
+                    self.assertEqual(attempt.failure_kind, "task_error")
+                    self.assertIsNone(attempt.running_started_at)
+                    continue
+                self.assertEqual((kills, events), ([], []))
+                self.assertEqual(observe(32, "running", running_started_at=reported_start), ([], [], []))
+                self.assertEqual(attempt.running_started_at, expected_start)
+                self.assertEqual(attempt.last_log_change_at, 32)
+                kills, _, events = observe(expected_start + 6, "running", gpu_utilization_pct=0)
+                self.assertEqual([action.reason for action in kills], ["timeout"])
+                self.assertEqual(events[0].kind, "task_timeout")
+
+    def test_batch_dispatch_prefers_unblocked_hosts_and_bounds_queue_headroom(self):
+        batch = HostConfig("batch", work_root="/batch", backend="batch_cli", speed_weight=5,
+                           backend_config={"max_concurrent_jobs": 5})
+        ssh = self.host()
+        tasks = [TaskSpec("either", "true", priority=1)] + [
+            TaskSpec(f"pinned-{i}", "true", nodes=2, allowed_hosts=("batch",)) for i in range(4)
+        ]
+        cluster, manifest, specs, state = self.runtime([batch, ssh], tasks)
+        reconcile_host_probe(state, cluster, specs, HostProbeSnapshot("a", True, gpus=[GpuSlotSnapshot(0)]), 0)
+        reconcile_host_probe(state, cluster, specs, HostProbeSnapshot(
+            "batch", True, gpus=[GpuSlotSnapshot(i, utilization_pct=None) for i in range(5)],
+            cluster_capacity={"free_pods": 10, "effective_free_pods": 0,
+                              "queue_head_blocked": True, "queue_headroom_jobs": 2},
+        ), 0)
+        assignments, _ = plan_dispatches(state, cluster, manifest, 0)
+        self.assertEqual([(a.task_id, a.host_id) for a in assignments],
+                         [("either", "a"), ("pinned-0", "batch"), ("pinned-1", "batch")])
+
+    def test_batch_external_busy_slots_do_not_cordon_or_preempt(self):
+        batch = HostConfig("batch", work_root="/batch", backend="batch_cli", external_gpu_policy="yield_host",
+                           external_grace_ticks=1, yield_preempt_running=True)
+        task = TaskSpec("work", "true")
+        cluster, _, specs, state = self.runtime([batch], [task])
+        state.tasks["work"].state = "running"
+        state.tasks["work"].attempts.append(TaskAttempt(1, "batch", [0], "/out", "/attempt", 0))
+        snapshot = HostProbeSnapshot("batch", True, gpus=[GpuSlotSnapshot(0, external_busy=True)],
+                                     attempts={"work": AttemptProbeStatus(True, job_state="running")})
+        self.assertEqual(reconcile_host_probe(state, cluster, specs, snapshot, 1), ([], [], []))
+        self.assertFalse(state.hosts["batch"].cordoned)
     def test_busy_without_pid_triggers_external_policies_on_leased_gpu(self):
         for policy in ("skip_gpu", "yield_host", "preempt_gpu"):
             with self.subTest(policy=policy):
@@ -631,19 +776,23 @@ class SchedulerCoreTests(SchedulerTestBase):
             (100, None, 10, "gpu_spin_no_log"),
             (100, 7, 7, "gpu_spin_no_log"),
         ):
-            with self.subTest(utilization=utilization, grace=grace):
-                task = TaskSpec("job", "true", stall_timeout_s=5, log_stall_grace_s=grace)
-                cluster, _, specs, state = self.runtime([self.host()], [task])
-                state.tasks["job"].state = "running"
-                state.tasks["job"].attempts.append(TaskAttempt(1, "a", [0], "/out", "/attempt", 0, pgid=42))
-                snapshot = HostProbeSnapshot(
-                    "a", True, gpus=[GpuSlotSnapshot(0, utilization_pct=utilization)],
-                    attempts={"job": AttemptProbeStatus(True, log_size=0)},
-                )
-                self.assertEqual(reconcile_host_probe(state, cluster, specs, snapshot, deadline - 1)[0], [])
-                kills, _, events = reconcile_host_probe(state, cluster, specs, snapshot, deadline)
-                self.assertEqual([kill.reason for kill in kills], ["stall_timeout"])
-                self.assertEqual(events[0].details["stall_reason"], reason)
+            for policy in (None, "kill_spin", "strict", "warn"):
+                with self.subTest(utilization=utilization, grace=grace, policy=policy):
+                    task = TaskSpec("job", "true", stall_timeout_s=5, log_stall_grace_s=grace,
+                                    **({"stall_policy": policy} if policy else {}))
+                    cluster, _, specs, state = self.runtime([self.host()], [task])
+                    state.tasks["job"].state = "running"
+                    state.tasks["job"].attempts.append(TaskAttempt(1, "a", [0], "/out", "/attempt", 0, pgid=42))
+                    snapshot = HostProbeSnapshot(
+                        "a", True, gpus=[GpuSlotSnapshot(0, utilization_pct=utilization)],
+                        attempts={"job": AttemptProbeStatus(True, log_size=0)},
+                    )
+                    self.assertEqual(reconcile_host_probe(state, cluster, specs, snapshot, deadline - 1), ([], [], []))
+                    kills, _, events = reconcile_host_probe(state, cluster, specs, snapshot, deadline)
+                    should_kill = policy in ("kill_spin", "strict") or (policy is None and utilization < 5)
+                    self.assertEqual([kill.reason for kill in kills], ["stall_timeout"] if should_kill else [])
+                    self.assertEqual(events[0].kind, "task_stall_timeout" if should_kill else "task_stall_warning")
+                    self.assertEqual(events[0].details["stall_reason"], reason)
 
     def test_gang_reserves_fastest_drain_and_dispatches_when_ready(self):
         for size in (4, 8):

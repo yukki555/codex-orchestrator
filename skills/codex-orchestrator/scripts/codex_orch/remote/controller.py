@@ -37,7 +37,8 @@ from .models import (
     TERMINAL_TASK_STATES, VALID_ID_RE, VALID_SSH_TARGET_RE, ClusterConfig, DispatchManifest, HostConfig,
     HostProbeSnapshot, HostRuntime, RetryPolicy, RunState, SyncConfig, TaskAttempt, TaskRuntime, TaskSpec, ValidationError,
     host_matches_task_static,
-    load_and_merge_additional_tasks, load_cluster_config, load_dispatch_manifest, render_task_command,
+    load_and_merge_additional_tasks, load_cluster_config, load_dispatch_manifest, render_progress_paths,
+    render_task_command,
     resolve_ssh_endpoint, validate_manifest_against_cluster,
 )
 from .scheduler import (
@@ -54,7 +55,7 @@ from .ssh_transport import RelayError, SshTransport, compute_file_sha256, host_k
 
 
 _STATE_FILES = ("state.v4.4.json", "state.v4.2.json", "state.v4.1.json", "state.json")
-_WATCHDOG_REASONS = ("timeout", "stall_timeout")
+_WATCHDOG_REASONS = ("timeout", "stall_timeout", "queue_timeout")
 _OWNERSHIP_FIELDS = ("workspace_dir", "conversation_id")
 _RUN_COMMANDS = {
     "run", "tick", "status", "logs", "triage", "wait", "stop", "cancel", "requeue",
@@ -434,7 +435,7 @@ def _manifest_records(manifest: DispatchManifest):
     for task in [*data["tasks"], data.get("defaults", {})]:
         for key in ("allow_shell_errors", "log_stall_grace_s", "max_drain_wait_s",
                     "nodes", "backend_overrides", "explicit_fields", "workdir", "allow_off_limits",
-                    "item_output_subdir"):
+                    "item_output_subdir", "stall_policy", "progress_paths", "queue_timeout_s"):
             task.pop(key, None)
     if data.get("sync", {}).get("mode") == "auto":
         if data["sync"]["local_dir"]:
@@ -463,7 +464,9 @@ def _state_records(state: RunState):
     for task in data["tasks"].values():
         for attempt in task["attempts"]:
             for key in ("last_log_line", "last_log_change_at", "external_job_id", "job_state", "submission_key",
-                        "cancel_requested_at", "last_kill_at", "kill_attempts"):
+                        "cancel_requested_at", "last_kill_at", "kill_attempts", "running_started_at",
+                        "last_progress_mtime", "last_progress_bytes", "last_gpu_utilization_pct",
+                        "last_telemetry_at", "last_stall_warning_at", "stall_warning_reason"):
                 attempt.pop(key, None)
     yield "state.json", data
 
@@ -504,6 +507,30 @@ def _attempts_on(state: RunState, host_id: str, *, include_submitting=False):
         attempt = runtime.leased_attempt if include_submitting else runtime.active_attempt
         if attempt is not None and attempt.host_id == host_id:
             yield task_id, runtime, attempt
+
+
+def _attempt_probe_request(state, host, task, attempt):
+    progress_paths = []
+    if task.progress_paths:
+        run_root = f"{host.work_root.rstrip('/')}/{state.run_id}"
+        dep_dirs = {dep: state.tasks[dep].completed_out_dir for dep in task.depends_on
+                    if state.tasks[dep].completed_out_dir is not None}
+        for relay in needs_cross_host_relay(state, task, host.id):
+            dep_dirs[relay.from_task] = f"{run_root}/relay_cache/{relay.from_task}"
+        try:
+            progress_paths = render_progress_paths(
+                task, host, run_id=state.run_id, out_dir=attempt.out_dir, attempt_dir=attempt.attempt_dir,
+                gpu_ids=attempt.gpu_ids, dep_out_dirs=dep_dirs, inputs_dir=f"{run_root}/inputs/{task.id}",
+            )
+        except ValidationError:
+            # A missing template value must not prevent liveness checks on an existing job.
+            pass
+    return {
+        "task_id": task.id, "attempt": attempt.attempt, "pgid": attempt.pgid,
+        "external_job_id": attempt.external_job_id, "gpu_ids": list(attempt.gpu_ids),
+        "attempt_dir": attempt.attempt_dir, "out_dir": attempt.out_dir,
+        "done_markers": list(task.done_markers), "progress_paths": progress_paths,
+    }
 
 
 def _preflight_command(manifest: DispatchManifest, host: HostConfig, run_id: str) -> str:
@@ -835,7 +862,7 @@ class RemoteController:
             host.setdefault("last_attempt_at", None)
             if host["backend"] == "batch_cli":
                 physical_leases, _ = dispatch_view.managed_batch_load(task for task in active if task["host"] == host_id)
-                host.update(dispatch_view.batch_capacity(host.get("cluster_capacity"), physical_leases))
+                host.update(dispatch_view.batch_capacity(runtime.cluster_capacity, physical_leases))
             else:
                 known = bool(runtime.gpus) or host["probed_at"] is not None
                 free = host["free_gpu_ids"]
@@ -1142,21 +1169,16 @@ class RemoteController:
             if recovered:
                 self._persist(run_dir, cluster, state, recovered)
             eligible = _eligible_host_ids(cluster, manifest, state)
-            requests = {
-                host_id: [
-                    {"task_id": task_id, "attempt": attempt.attempt, "pgid": attempt.pgid,
-                     "external_job_id": attempt.external_job_id, "gpu_ids": list(attempt.gpu_ids),
-                     "attempt_dir": attempt.attempt_dir, "out_dir": attempt.out_dir,
-                     "done_markers": list(tasks[task_id].done_markers)}
+            requests = {}
+            marker_checks = {}
+            for host_id, runtime in state.hosts.items():
+                if host_id not in eligible or not runtime.preflight_ok or (not force_probe and runtime.next_probe_at > now):
+                    continue
+                host = cluster.hosts[host_id]
+                requests[host_id] = [
+                    _attempt_probe_request(state, host, tasks[task_id], attempt)
                     for task_id, _, attempt in _attempts_on(state, host_id)
                 ]
-                for host_id, runtime in state.hosts.items()
-                if host_id in eligible and runtime.preflight_ok
-                and (force_probe or runtime.next_probe_at <= now)
-            }
-            marker_checks = {}
-            for host_id in requests:
-                host = cluster.hosts[host_id]
                 marker_checks[host_id] = [
                     {"task_id": task.id, "done_markers": list(task.done_markers),
                      "out_dir": f"{host.work_root.rstrip('/')}/{state.run_id}/outputs/{task.id}"}
@@ -1173,6 +1195,7 @@ class RemoteController:
                       if runtime.active_attempt is not None}
             pending_dag = [task_id for task_id, runtime in state.tasks.items() if runtime.state == "pending"]
             now = self.clock()
+            endpoints_changed = False
             for snapshot in snapshots:
                 if snapshot.ok:
                     for task_id, _, attempt in _attempts_on(state, snapshot.host_id):
@@ -1184,6 +1207,22 @@ class RemoteController:
                 kills, transfers, changes = reconcile_host_probe(
                     state, cluster, tasks, snapshot, now, defer_existing_done=True,
                 )
+                if not snapshot.ok:
+                    host = cluster.hosts[snapshot.host_id]
+                    if host.backend == "ssh_host" and host.raw_ssh_target == "auto":
+                        try:
+                            resolved = resolve_ssh_endpoint(host, _workspace_for_run(run_dir, state))
+                        except ValidationError:
+                            resolved = host
+                        if (resolved.ssh_target, resolved.ssh_port) != (host.ssh_target, host.ssh_port):
+                            self._backend(run_dir, host).close()
+                            cluster.hosts[host.id] = resolved
+                            state.hosts[host.id].next_probe_at = now
+                            endpoints_changed = True
+                            changes.append(SchedulerEvent(now, "host_endpoint_refreshed", host_id=host.id, details={
+                                "old_target": host.ssh_target, "old_port": host.ssh_port,
+                                "new_target": resolved.ssh_target, "new_port": resolved.ssh_port,
+                            }))
                 for event in changes:
                     if event.kind == "task_completed" and not event.details.get("prechecked"):
                         payload = snapshot.attempts[event.task_id].done_payload
@@ -1207,6 +1246,8 @@ class RemoteController:
                 preempts.extend(kills)
                 pulls.extend(transfers)
                 events.extend(changes)
+            if endpoints_changed:
+                _write_cluster(run_dir, cluster)
             pending = {}
             for action in preempts:
                 if action.reason in _WATCHDOG_REASONS:
@@ -1326,6 +1367,8 @@ class RemoteController:
                 command = render_task_command(
                     task, host, dep_out_dirs=dep_dirs, inputs_dir=inputs_dir, **options,
                 )
+                if task.progress_paths:
+                    render_progress_paths(task, host, dep_out_dirs=dep_dirs, inputs_dir=inputs_dir, **options)
             except Exception as exc:
                 ok, handle, reason = False, None, str(exc)
             else:
@@ -2687,10 +2730,14 @@ def _emit(result: dict[str, Any], output_format: str) -> None:
         ])
         _table("EXECUTION_ORDER", ("TASK_ID",), [(tid,) for tid in result["execution_order"]])
     if status or start_receipt:
-        _table("HOSTS", ("HOST", "STATE", "FREE", "LEASED", "DISK_GB", "DRAINING_FOR"), [
+        queue_fields = ("queue_head_blocked", "queue_head_job_id", "queue_head_pods") if (
+            status and any(host.get("backend") == "batch_cli" for host in hosts.values())
+        ) else ()
+        columns = ("HOST", "STATE", "FREE", "LEASED", "DISK_GB", "DRAINING_FOR")
+        _table("HOSTS", columns + tuple(field.upper() for field in queue_fields), [
             (host_id, host["state"], ",".join(map(str, host["free_gpu_ids"])) or "-",
              ",".join(map(str, host["leased_gpu_ids"])) or "-", host.get("disk_free_gb"),
-             host.get("draining_for"))
+             host.get("draining_for"), *(host.get(field) for field in queue_fields))
             for host_id, host in sorted(hosts.items())
         ])
     if start_receipt:
@@ -2711,8 +2758,10 @@ def _emit(result: dict[str, Any], output_format: str) -> None:
             rows.append((task_id, task["state"], task.get("completed_host") or last.get("host_id"),
                          ",".join(map(str, last.get("gpu_ids", []))) or "-", len(attempts),
                          last.get("exit_code"), last.get("failure_kind") or last.get("cancel_reason"),
-                         elapsed, last.get("last_log_line") or None))
-        _table("TASKS", ("TASK_ID", "STATE", "HOST", "GPUS", "ATTEMPTS", "EXIT", "FAILURE", "ELAPSED", "LAST_LOG"), rows)
+                         elapsed, last.get("last_log_line") or None,
+                         last.get("last_gpu_utilization_pct"), last.get("stall_warning_reason")))
+        _table("TASKS", ("TASK_ID", "STATE", "HOST", "GPUS", "ATTEMPTS", "EXIT", "FAILURE", "ELAPSED", "LAST_LOG",
+                         "GPU_UTIL%", "STALL_WARNING"), rows)
 
 
 _PS_SELECTOR_ERROR = (

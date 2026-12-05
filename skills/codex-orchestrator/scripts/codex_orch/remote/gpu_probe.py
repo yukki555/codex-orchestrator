@@ -29,6 +29,7 @@ import stat
 import subprocess
 import sys
 from collections import defaultdict
+from itertools import islice
 from pathlib import Path, PurePosixPath
 
 GPU_QUERY = [
@@ -246,7 +247,63 @@ def marker_present(root, marker):
     except (OSError, ValueError):
         return False
 
-def probe_attempt(attempt, live_pgids):
+def progress_files(path):
+    try:
+        stats = path.stat()
+        if stat.S_ISREG(stats.st_mode):
+            yield stats
+        elif stat.S_ISDIR(stats.st_mode):
+            with os.scandir(path) as entries:
+                for entry in islice(entries, 64):
+                    try:
+                        stats = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(stats.st_mode):
+                        yield stats
+    except OSError:
+        pass
+
+def process_tree(processes):
+    children, names = defaultdict(list), {}
+    if Path("/proc").is_dir():
+        for pid in processes:
+            try:
+                record = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+                end = record.rindex(")")
+                name = record[record.index("(") + 1:end]
+                parent = int(record[end + 1:].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            children[parent].append(pid)
+            names[pid] = name
+    return children, names
+
+def storage_write_bytes(pgid, processes, children, names):
+    if type(pgid) is not int or pgid <= 1:
+        return 0
+    pending = [pid for pid, group in processes.items() if group == pgid or pid == pgid]
+    visited, total = set(), 0
+    while pending:
+        pid = pending.pop()
+        if pid in visited:
+            continue
+        visited.add(pid)
+        pending.extend(children.get(pid, ()))
+        if names.get(pid) == "tee":
+            continue
+        try:
+            lines = Path(f"/proc/{pid}/io").read_text().splitlines()
+            for line in lines:
+                field, _, value = line.partition(":")
+                if field == "write_bytes":
+                    total += int(value)
+                    break
+        except (OSError, ValueError):
+            continue
+    return total
+
+def probe_attempt(attempt, live_pgids, process_info=None):
     pgid = attempt["pgid"]
     directory = Path(attempt["attempt_dir"])
     out_dir = Path(attempt["out_dir"])
@@ -267,6 +324,12 @@ def probe_attempt(attempt, live_pgids):
             log_tail = log.read(4096).decode("utf-8", errors="replace")
     except OSError:
         pass
+    progress_mtime = file_bytes = None
+    for path in (out_dir, *map(Path, attempt.get("progress_paths") or ())):
+        for stats in progress_files(path):
+            progress_mtime = stats.st_mtime if progress_mtime is None else max(progress_mtime, stats.st_mtime)
+            file_bytes = (file_bytes or 0) + stats.st_size
+    written = storage_write_bytes(pgid, *process_info) if process_info is not None else 0
     return {
         "attempt": attempt["attempt"],
         "pgid_alive": bool(pgid and (pgid in live_pgids or kill0_pgid(pgid))),
@@ -275,6 +338,8 @@ def probe_attempt(attempt, live_pgids):
         "log_tail": log_tail,
         "log_size": log_size,
         "log_mtime": log_mtime,
+        "progress_mtime": round(progress_mtime, 3) if progress_mtime is not None else None,
+        "progress_bytes": (file_bytes or 0) + written if file_bytes is not None or written > 0 else None,
     }
 
 def disk_free(work_root):
@@ -296,6 +361,7 @@ def disk_free(work_root):
 def probe(request):
     processes = parse_processes()
     live_pgids = set(processes.values())
+    process_info = (processes, *process_tree(processes)) if request["attempts"] else None
     gpus, warning = [], None
     accelerator = request["accelerator"]
     if accelerator in ("nvidia", "ppu"):
@@ -323,7 +389,7 @@ def probe(request):
             key=lambda gpu: gpu["index"],
         ),
         "attempts": {
-            attempt["task_id"]: probe_attempt(attempt, live_pgids)
+            attempt["task_id"]: probe_attempt(attempt, live_pgids, process_info)
             for attempt in request["attempts"]
         },
         "disk_free_gb": free_gb,
@@ -367,7 +433,8 @@ def build_probe_request(
 ) -> dict[str, Any]:
     attempt_keys = ("task_id", "attempt", "pgid", "attempt_dir", "out_dir", "done_markers")
     attempts = [
-        {**{key: attempt[key] for key in attempt_keys}, "gpu_ids": list(attempt.get("gpu_ids", []))}
+        {**{key: attempt[key] for key in attempt_keys}, "gpu_ids": list(attempt.get("gpu_ids", [])),
+         "progress_paths": list(attempt.get("progress_paths", ()))}
         for attempt in active_attempts
     ]
     return {
@@ -444,6 +511,12 @@ def parse_probe_response(host: HostConfig, raw_stdout: str) -> HostProbeSnapshot
                 or (status.log_size is not None and (type(status.log_size) is not int or status.log_size < 0))
                 or (status.log_mtime is not None and (
                     type(status.log_mtime) not in (int, float) or status.log_mtime < 0
+                ))
+                or (status.progress_bytes is not None and (
+                    type(status.progress_bytes) is not int or status.progress_bytes < 0
+                ))
+                or (status.progress_mtime is not None and (
+                    type(status.progress_mtime) not in (int, float) or status.progress_mtime < 0
                 ))
             ):
                 return failed

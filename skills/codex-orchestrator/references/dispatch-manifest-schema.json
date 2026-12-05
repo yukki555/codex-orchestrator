@@ -131,6 +131,9 @@
           ]
         },
         "log_stall_grace_s": {"type": ["integer", "null"]},
+        "stall_policy": {"enum": ["safe", "kill_spin", "strict", "warn"], "description": "Defaults to safe."},
+        "progress_paths": {"type": "array", "items": {"type": "string", "description": "A non-empty path without NUL bytes."}},
+        "queue_timeout_s": {"type": ["integer", "null"], "description": "An optional positive queue timeout in seconds."},
         "max_drain_wait_s": {"type": ["integer", "null"]},
         "stall_timeout_s": {
           "type": [
@@ -326,6 +329,9 @@
             ]
           },
           "log_stall_grace_s": {"type": ["integer", "null"]},
+          "stall_policy": {"enum": ["safe", "kill_spin", "strict", "warn"], "description": "Defaults to safe."},
+          "progress_paths": {"type": "array", "items": {"type": "string", "description": "A non-empty path without NUL bytes."}},
+          "queue_timeout_s": {"type": ["integer", "null"], "description": "An optional positive queue timeout in seconds."},
           "max_drain_wait_s": {"type": ["integer", "null"]},
           "stall_timeout_s": {
             "type": [

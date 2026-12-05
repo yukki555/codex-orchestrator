@@ -27,8 +27,35 @@ Protocol v1.1 keeps the wire version at `"1"`. Adapters can ignore request field
 
 ## Probe observations
 
-`active_attempts` contains objects with `task_id`, `attempt`, `external_job_id`, `pgid`, `out_dir`, `attempt_dir`, `gpu_ids`, and `done_markers`. Batch attempts have a null `pgid`. Entries in `marker_checks` contain `task_id`, `out_dir`, and `done_markers` for existing-output detection. `all_managed_job_ids` includes the current run's job IDs and those leased by other live controllers on the same inventory host.
+`active_attempts` contains objects with `task_id`, `attempt`, `external_job_id`, `pgid`, `out_dir`, `attempt_dir`, `gpu_ids`, and `done_markers`. The additive `progress_paths` array contains rendered file or directory paths to check for progress. Batch attempts have a null `pgid`. Entries in `marker_checks` contain `task_id`, `out_dir`, and `done_markers` for existing-output detection. `all_managed_job_ids` includes the current run's job IDs and those leased by other live controllers on the same inventory host.
 
 Return `attempts` as an object keyed by task ID. Each observation has a `job_state` and may include `attempt`, `exit_code`, `done_markers_present`, `log_tail`, `log_size`, and `log_mtime`. Omit attempts whose state is unknown. The controller normalizes `pending` to `queued`. Queued and running jobs remain active. Queued jobs refresh the stall timer. A succeeded job maps to exit code 0 and defaults to having its markers present. A failed job uses its reported nonzero integer exit code or 1. A cancelled job maps to 143. Both failed and cancelled jobs default to having their markers absent.
 
-Each GPU slot object has an integer `index` and can include `memory_total_mb`, `memory_used_mb`, `utilization_pct`, `external_pids`, and `external_busy`. Use null for unknown utilization. Omitted or null `gpus` gives CPU hosts an empty slot list and other hosts the configured `gpu_ids` or contiguous virtual indices sized by `max_concurrent_jobs`. A non-CPU batch host uses one virtual slot per dispatched job. The probe can also return `cluster_capacity.free_pods` as an integer. The scheduler limits a dispatch wave by available pods, free job slots, and the inventory's optional `max_pods_per_job`.
+Attempt observations can include the following additive fields. Omit a field or return null when the value is unavailable.
+
+| Field | Type and meaning |
+| --- | --- |
+| `gpu_utilization_pct` | Finite nonnegative number for this attempt's GPU utilization. It takes precedence over virtual slot utilization. |
+| `gpu_memory_used_mb` | Nonnegative integer memory usage in MB for this attempt. |
+| `telemetry_at` | Finite nonnegative Unix timestamp in seconds for the telemetry sample. |
+| `progress_mtime` | Finite nonnegative Unix timestamp in seconds for the latest observed progress file modification. |
+| `progress_bytes` | Nonnegative integer count of progress bytes, such as observed output sizes or cumulative storage writes. An increase over the previous maximum counts as progress. |
+| `running_started_at` | Finite nonnegative Unix timestamp in seconds for the attempt's transition to running. The controller measures `timeout_s` from this value when available. |
+
+Integers and numbers exclude booleans. The default `safe` stall policy warns on missing utilization or high utilization during prolonged stdout and progress silence, and cancels when that silence coincides with low utilization. The optional `queue_timeout_s` applies while the job is queued.
+
+Each GPU slot object has an integer `index` and can include `memory_total_mb`, `memory_used_mb`, `utilization_pct`, `external_pids`, and `external_busy`. Use null for unknown utilization. Omitted or null `gpus` gives CPU hosts an empty slot list and other hosts the configured `gpu_ids` or contiguous virtual indices sized by `max_concurrent_jobs`. A non-CPU batch host uses one virtual slot per dispatched job.
+
+The optional `cluster_capacity` object can report integer `free_pods` for existing adapters and the following queue fields.
+
+| Field | Meaning |
+| --- | --- |
+| `physical_free_pods` | Integer count of physically available pods. |
+| `effective_free_pods` | Integer count of pods immediately available after accounting for queue limits. This takes precedence over `free_pods` for dispatch. |
+| `queue_head_blocked` | Boolean indicating that the queue head is blocked. The scheduler lowers this host's dispatch score. |
+| `queue_head_job_id`, `queue_head_pods`, `queue_head_priority`, `queue_head_created_at` | The queue head's job ID string, integer pod count, integer priority, and creation time, when known. |
+| `external_queued_jobs`, `external_queued_pods` | Integer counts of queued jobs and pods outside the controller's managed jobs. |
+| `queue_headroom_jobs` | Integer count of additional jobs the adapter can admit to the queue when immediate pod capacity is insufficient. |
+| `queue_warning` | Optional string describing a queue condition. |
+
+Dispatch also respects the host job limit, available virtual slots, and the inventory's optional `max_pods_per_job`.

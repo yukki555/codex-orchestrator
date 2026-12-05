@@ -214,10 +214,12 @@ def _reconcile_attempt(
     # An omitted observation says nothing about process liveness.
     if status is None or (status.attempt is not None and status.attempt != attempt.attempt):
         return
-    if status.job_state is not None:
-        if status.job_state == "queued" or attempt.job_state == "queued":
-            attempt.last_activity_at = now
-            attempt.last_log_change_at = now
+    prev_job_state = attempt.job_state
+    queued = status.job_state == "queued"
+    if queued or prev_job_state == "queued":
+        attempt.last_activity_at = attempt.last_log_change_at = now
+        attempt.stall_warning_reason = attempt.last_stall_warning_at = None
+    if status.job_state is not None or prev_job_state == "queued":
         attempt.job_state = status.job_state
     log_line = next((line.strip()[:120] for line in reversed(status.log_tail.splitlines()) if line.strip()), "")
     log_tail_changed = bool(log_line and log_line != attempt.last_log_line)
@@ -270,8 +272,8 @@ def _reconcile_attempt(
                 host_rt.recent_affinity_keys.append(key)
         return
 
-    if attempt.cancel_reason == "stall_timeout" and (payload is not None or not status.pgid_alive):
-        kind, reason = "task_error", "stall_timeout"
+    if attempt.cancel_reason in ("stall_timeout", "queue_timeout") and (payload is not None or not status.pgid_alive):
+        kind, reason = "task_error", attempt.cancel_reason
     elif timed_out or (attempt.cancel_reason == "timeout" and (payload is not None or not status.pgid_alive)):
         kind, reason = "task_error", "timeout"
     elif payload is not None:
@@ -284,8 +286,14 @@ def _reconcile_attempt(
     elif not status.pgid_alive:
         kind, reason = "infra_error", "process_vanished"
     else:
+        if not queued and attempt.running_started_at is None:
+            if status.running_started_at is not None:
+                attempt.running_started_at = status.running_started_at
+            else:
+                attempt.running_started_at = now if prev_job_state == "queued" else attempt.started_at
+        baseline_start = attempt.running_started_at if attempt.running_started_at is not None else attempt.started_at
         if attempt.last_activity_at is None:
-            attempt.last_activity_at = attempt.started_at
+            attempt.last_activity_at = baseline_start
         log_changed = (
             (status.log_size is not None and attempt.last_log_size is not None
              and status.log_size != attempt.last_log_size)
@@ -299,44 +307,81 @@ def _reconcile_attempt(
         if status.log_mtime is not None:
             attempt.last_log_mtime = status.log_mtime
         if attempt.last_log_change_at is None:
-            attempt.last_log_change_at = attempt.started_at
-        if log_changed:
+            attempt.last_log_change_at = baseline_start
+
+        progress_changed = False
+        if status.progress_mtime is not None:
+            previous = attempt.last_progress_mtime
+            progress_changed = status.progress_mtime > (baseline_start if previous is None else previous)
+            if previous is None or status.progress_mtime > previous:
+                attempt.last_progress_mtime = status.progress_mtime
+        if status.progress_bytes is not None:
+            previous = attempt.last_progress_bytes
+            if previous is None or status.progress_bytes > previous:
+                attempt.last_progress_bytes = status.progress_bytes
+                progress_changed |= previous is not None
+        progressed = log_changed or progress_changed
+        if progressed:
             attempt.last_log_change_at = now
-        samples = [gpu.utilization_pct for gpu in host_rt.gpus if gpu.index in attempt.gpu_ids]
-        utilization = max((sample for sample in samples if sample is not None), default=None)
-        if utilization is None and not samples and host.backend == "ssh_host":
-            utilization = 0
-        if log_changed or (utilization is not None and utilization > 0):
+            attempt.stall_warning_reason = attempt.last_stall_warning_at = None
+        utilization = status.gpu_utilization_pct
+        if utilization is None:
+            samples = [gpu.utilization_pct for gpu in host_rt.gpus if gpu.index in attempt.gpu_ids]
+            utilization = max((sample for sample in samples if sample is not None), default=None)
+            if not samples and host.backend == "ssh_host":
+                utilization = 0
+        if utilization is not None:
+            attempt.last_gpu_utilization_pct = utilization
+        if status.telemetry_at is not None:
+            attempt.last_telemetry_at = status.telemetry_at
+        if progressed or (utilization is not None and utilization > 0):
             attempt.last_activity_at = now
+
         silent_s = now - attempt.last_log_change_at
+        cancel_reason = None
         stall_reason = None
-        if task.stall_timeout_s is not None:
+        if queued:
+            if task.queue_timeout_s is not None and now - attempt.started_at > task.queue_timeout_s:
+                cancel_reason = "queue_timeout"
+        elif task.timeout_s is not None and now - baseline_start > task.timeout_s:
+            cancel_reason = "timeout"
+        elif task.stall_timeout_s is not None:
             if utilization is not None and utilization < 5 and silent_s >= task.stall_timeout_s:
                 stall_reason = "log_and_gpu_idle"
             elif (utilization is None or utilization >= 5) and silent_s >= (
                 task.log_stall_grace_s or 2 * task.stall_timeout_s
             ):
                 stall_reason = "log_stall_unknown_gpu_utilization" if utilization is None else "gpu_spin_no_log"
-        if task.timeout_s is not None and now - attempt.started_at > task.timeout_s:
-            attempt.cancel_reason = "timeout"
+        details = {"attempt": attempt.attempt}
+        if stall_reason is not None:
+            details.update(stall_timeout_s=task.stall_timeout_s, idle_s=round(silent_s, 2),
+                           stall_reason=stall_reason)
+            if (
+                task.stall_policy == "strict"
+                or (task.stall_policy == "kill_spin" and utilization is not None)
+                or (task.stall_policy == "safe" and stall_reason == "log_and_gpu_idle")
+            ):
+                cancel_reason = "stall_timeout"
+            elif (
+                attempt.stall_warning_reason != stall_reason
+                or attempt.last_stall_warning_at is None
+                or now - attempt.last_stall_warning_at >= max(300.0, task.stall_timeout_s / 2.0)
+            ):
+                attempt.stall_warning_reason = stall_reason
+                attempt.last_stall_warning_at = now
+                details.update(stall_policy=task.stall_policy, gpu_utilization_pct=utilization)
+                events.append(SchedulerEvent(now, "task_stall_warning", task.id, host.id, details))
+        if cancel_reason is not None:
+            attempt.cancel_reason = cancel_reason
             attempt.state = "cancelling"
-            preempts.append(_preempt(task.id, attempt, "timeout"))
-            events.append(SchedulerEvent(now, "task_timeout", task.id, host.id, {"attempt": attempt.attempt}))
-        elif stall_reason is not None:
-            attempt.cancel_reason = "stall_timeout"
-            attempt.state = "cancelling"
-            preempts.append(_preempt(task.id, attempt, "stall_timeout"))
-            events.append(SchedulerEvent(now, "task_stall_timeout", task.id, host.id, {
-                "attempt": attempt.attempt, "stall_timeout_s": task.stall_timeout_s, "idle_s": round(silent_s, 2),
-                "stall_reason": stall_reason,
-            }))
-        if attempt.state == "cancelling":
             attempt.cancel_requested_at = attempt.last_kill_at = now
             attempt.kill_attempts = 1
+            preempts.append(_preempt(task.id, attempt, cancel_reason))
+            events.append(SchedulerEvent(now, f"task_{cancel_reason}", task.id, host.id, details))
         return
 
     nr_reason = None
-    if reason not in ("timeout", "stall_timeout", "missing_done_markers"):
+    if reason not in ("timeout", "stall_timeout", "queue_timeout", "missing_done_markers"):
         nr_reason = _non_retryable_reason(task, attempt.exit_code, status.log_tail)
     event = _finish_failure(
         task, runtime, attempt, kind=kind, reason=nr_reason or reason, now=now,
@@ -387,6 +432,8 @@ def _reconcile_external(
     state: RunState, host: HostConfig, host_rt: HostRuntime, tasks_by_id: dict[str, TaskSpec],
     managed_gpus: set[int], now: float, preempts: list[PreemptAction], events: list[SchedulerEvent],
 ) -> None:
+    if host.backend == "batch_cli":
+        return
     occupied = {
         gpu.index for gpu in host_rt.gpus
         if gpu.external_pids or gpu.external_busy or (
@@ -640,10 +687,20 @@ def plan_dispatches(
     cpu_tasks: Counter[str] = Counter()
     active_tasks: Counter[str] = Counter()
     free_pods = {}
+    queue_headroom = {}
+    blocked_queue_heads = set()
     for host_id, runtime in state.hosts.items():
-        count = (runtime.cluster_capacity or {}).get("free_pods")
+        capacity = runtime.cluster_capacity or {}
+        count = capacity.get("effective_free_pods")
+        if type(count) is not int:
+            count = capacity.get("free_pods")
         if type(count) is int:
             free_pods[host_id] = count
+        headroom = capacity.get("queue_headroom_jobs")
+        if type(headroom) is int:
+            queue_headroom[host_id] = headroom
+        if capacity.get("queue_head_blocked"):
+            blocked_queue_heads.add(host_id)
     unknown_estimates = set()
     drain_by_host: dict[str, float] = {host_id: 0.0 for host_id in cluster.hosts}
     for task_id, runtime in state.tasks.items():
@@ -716,8 +773,11 @@ def plan_dispatches(
             if host.backend == "batch_cli":
                 if active_tasks[host_id] >= host.backend_config.get("max_concurrent_jobs", 1):
                     continue
-                if host_id in free_pods and free_pods[host_id] < task.nodes:
+                if (host_id in free_pods and free_pods[host_id] < task.nodes
+                        and queue_headroom.get(host_id, 0) <= 0):
                     continue
+                if host_id in blocked_queue_heads:
+                    affinity_bonus -= 250.0
                 if host.accelerator != "cpu":
                     free_gpus = compute_free_gpus(host, host_rt, leases[host_id], now)
                     if not free_gpus:
@@ -757,8 +817,10 @@ def plan_dispatches(
         host = cluster.hosts[host_id]
         if host.backend == "batch_cli":
             active_tasks[host_id] += 1
-            if host_id in free_pods:
+            if host_id in free_pods and free_pods[host_id] >= task.nodes:
                 free_pods[host_id] -= task.nodes
+            elif host_id in queue_headroom:
+                queue_headroom[host_id] = max(0, queue_headroom[host_id] - 1)
         gpu_ids = free_gpus[:1 if host.backend == "batch_cli" else task.gpus]
         if gpu_ids:
             leases[host_id].update(gpu_ids)

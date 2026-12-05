@@ -506,10 +506,64 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
         triage = json.loads(self.cli("triage", "--run", submitted["run_id"], "--task", "late", "--format", "json"))
         self.assertEqual((triage["state"], triage["attempt"]["exit_code"]), ("completed", 0))
 
+    def test_auto_endpoint_refreshes_after_probe_failure_and_reconnects(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        agents = workspace / "AGENTS.md"
+        agents.write_text("a: ssh worker@old -p 2201\n")
+        self.config([self.task("job", 1000)], {"a": self.host(ssh_target="auto")})
+        observed = []
+
+        def probe(transport, host, active):
+            observed.append((host.ssh_target, host.ssh_port))
+            if host.ssh_target == "worker@old" and len(observed) > 1:
+                return HostProbeSnapshot(host.id, False)
+            return transport.probe(host, active)
+
+        with patch.object(self.controller, "probe_fn", probe):
+            self.initialize(workspace=workspace)
+            self.tick()
+            agents.write_text("a: ssh 'unterminated\n")
+            for _ in range(3):
+                self.tick(advance=1, force_probe=True)
+            self.assertEqual(self.status()["hosts"]["a"]["state"], "unreachable")
+            agents.write_text("a: ssh worker@new -p2202\n")
+            self.tick(force_probe=True)
+            self.assertIn(("close", ["a"]), self.transport.calls)
+            host = load_cluster_config(self.run_dir / "cluster.json").hosts["a"]
+            self.assertEqual((host.ssh_target, host.ssh_port, host.raw_ssh_target), ("worker@new", 2202, "auto"))
+            self.assertEqual(self.status()["hosts"]["a"]["next_probe_at"], self.clock())
+            self.tick()
+
+        self.assertEqual(observed[-1], ("worker@new", 2202))
+        status = self.status()
+        self.assertEqual(status["hosts"]["a"]["state"], "ready")
+        self.assertEqual(status["tasks"]["job"]["state"], "running")
+        events = [json.loads(line) for line in (self.run_dir / "events.jsonl").read_text().splitlines()]
+        refreshed = [event for event in events if event["kind"] == "host_endpoint_refreshed"]
+        self.assertEqual([event["details"] for event in refreshed], [{
+            "old_target": "worker@old", "old_port": 2201, "new_target": "worker@new", "new_port": 2202,
+        }])
+
+    def test_tick_renders_progress_paths_in_attempt_probe(self):
+        paths = ["metrics.jsonl", "{out_dir}/checkpoint", "{attempt_dir}/latest", "{work_root}/global",
+                 "{repo_dir}/{task_id}", "{cache_dir}/{run_id}", "{inputs_dir}/stats"]
+        self.start_run([self.task("job", 100, progress_paths=paths)],
+                       {"a": self.host(vars={"repo_dir": "/repo", "cache_dir": "/cache"})})
+        self.tick()
+        request = next(call[2][0] for call in reversed(self.transport.calls) if call[0] == "probe" and call[2])
+        run_id = self.status()["run_id"]
+        self.assertEqual(request["progress_paths"], [
+            f"{request['out_dir']}/metrics.jsonl", f"{request['out_dir']}/checkpoint",
+            f"{request['attempt_dir']}/latest", "/remote/work/global", "/repo/job",
+            f"/cache/{run_id}", f"/remote/work/{run_id}/inputs/job/stats",
+        ])
+
     def test_phase_two_snapshots_round_trip_with_strict_v40_records(self):
         self.config([self.task("job", backend_overrides={"envs": {"A": "b"}}, nodes=1)],
                     {"a": self.host(agents_md_label="local", shared_storage_group="cluster")},
-                    defaults={"nodes": 1, "backend_overrides": {"image": "train"}}, sync={"mode": "auto"})
+                    defaults={"nodes": 1, "backend_overrides": {"image": "train"}, "stall_policy": "warn",
+                              "progress_paths": ["metrics.jsonl"], "queue_timeout_s": 120}, sync={"mode": "auto"})
         self.initialize()
         self.tick()
         records = {
@@ -537,6 +591,17 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
         self.assertNotIn("defaults", {key: value for key, value in manifest.items() if value})
         self.assertEqual(strict["HostState"](**state.hosts["a"]).state, "ready")
         self.assertIsNotNone(strict["Attempt"](**state.tasks["job"]["attempts"][0]).pgid)
+        modern_manifest = json.loads((self.run_dir / "manifest.json").read_text())
+        for record in (modern_manifest["defaults"], modern_manifest["tasks"][0]):
+            self.assertEqual({key: record[key] for key in ("stall_policy", "progress_paths", "queue_timeout_s")}, {
+                "stall_policy": "warn", "progress_paths": ["metrics.jsonl"], "queue_timeout_s": 120,
+            })
+        modern_state = json.loads((self.run_dir / "state.v4.4.json").read_text())
+        attempt = modern_state["tasks"]["job"]["attempts"][0]
+        self.assertTrue(all(key in attempt for key in (
+            "running_started_at", "last_progress_mtime", "last_progress_bytes", "last_gpu_utilization_pct",
+            "last_telemetry_at", "last_stall_warning_at", "stall_warning_reason",
+        )))
 
     def test_controller_resumes_legacy_state_files_in_order(self):
         self.start_run([self.task("job", 20, allowed_hosts=["a"])])

@@ -10,7 +10,8 @@ from .env import redact_secrets
 
 
 ACTIVE_TASK_STATES = {"running", "queued", "submitting"}
-ACTIVE_TASK_FIELDS = ("id", "state", "host", "nodes", "gpus", "external_job_id", "last_log_line")
+ACTIVE_TASK_FIELDS = ("id", "state", "host", "nodes", "gpus", "external_job_id", "last_log_line",
+                      "gpu_utilization_pct", "stall_warning")
 CAPACITY_FIELDS = ("total_gpus", "free_gpus", "leased_gpus", "external_busy_gpus",
                    "free_pods", "total_pods", "pod_gpu", "active_managed_jobs")
 FAILURE_FIELDS = ("id", "host", "failure_reason", "last_log_line")
@@ -91,7 +92,7 @@ def compact_tasks(rows, fields, limit=None, *, secret=None):
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             continue
         tasks.append({
-            key: number(row.get(key)) if key in ("nodes", "gpus")
+            key: number(row.get(key)) if key in ("nodes", "gpus", "gpu_utilization_pct")
             else safe_text(row.get(key), 200 if key in ("last_log_line", "failure_reason") else None,
                            secret=secret)
             for key in fields
@@ -129,7 +130,9 @@ def task_details(tasks, specs):
         if state in ACTIVE_TASK_STATES:
             active.append(dict(row, state=display_state(state, attempt),
                                nodes=spec.get("nodes", 1), gpus=spec.get("gpus"),
-                               external_job_id=attempt.get("external_job_id")))
+                               external_job_id=attempt.get("external_job_id"),
+                               gpu_utilization_pct=attempt.get("last_gpu_utilization_pct"),
+                               stall_warning=attempt.get("stall_warning_reason")))
         elif state in ("failed", "stalled"):
             failures.append((number(attempt.get("finished_at"), 0),
                              dict(row, failure_reason=attempt.get("failure_kind") or attempt.get("cancel_reason"))))
@@ -291,7 +294,10 @@ def batch_capacity(capacity, leased=None):
                 continue
         result["free_gpus"] = free
     return dict(result, node_gpu_histogram=histogram, leased_gpus=leased,
-                external_busy_gpus=external_busy_gpus(result["total_gpus"], result["free_gpus"], leased))
+                external_busy_gpus=external_busy_gpus(result["total_gpus"], result["free_gpus"], leased),
+                queue_head_blocked=bool(capacity["queue_head_blocked"]) if "queue_head_blocked" in capacity else None,
+                queue_head_job_id=safe_text(capacity.get("queue_head_job_id")),
+                queue_head_pods=integer(capacity.get("queue_head_pods")))
 
 
 def host_fields(host, *, secret=None):

@@ -157,6 +157,27 @@ class BatchBackendTests(SimulatedDispatchTestBase):
         self.assertEqual(request["backend_overrides"], {"from_job": "old", "max_minutes": 10, "image": "trainer",
                                                        "envs": {"X": "a=b"}, "with_all_mounts": True})
 
+    def test_parse_attempt_telemetry_and_validate_numeric_fields(self):
+        fields = {
+            "gpu_utilization_pct": 42.5, "gpu_memory_used_mb": 1024, "telemetry_at": 90,
+            "progress_mtime": 91.25, "progress_bytes": 2048, "running_started_at": 80,
+        }
+        parse = BatchCliBackend._parse_attempts
+        status = parse({"job": {"job_state": "running", **fields}})["job"]
+        self.assertEqual({key: getattr(status, key) for key in fields}, fields)
+        legacy = parse({"job": {"job_state": "pending"}})["job"]
+        self.assertEqual(legacy.job_state, "queued")
+        self.assertTrue(all(getattr(legacy, key) is None for key in fields))
+        for key in fields:
+            status = parse({"job": {"job_state": "running", key: None}})["job"]
+            self.assertIsNone(getattr(status, key))
+            invalid = [True, False, -1, "0", [], {}, float("nan"), float("inf"), float("-inf")]
+            if key in ("gpu_memory_used_mb", "progress_bytes"):
+                invalid.append(1.0)
+            for value in invalid:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    parse({"job": {"job_state": "running", key: value}})
+
     def test_batch_physical_capacity_preserves_virtual_slots(self):
         self.install_patch(patch.dict(os.environ, {"CODEX_ORCH_DISABLE_DISPATCH_REGISTRY": "0"}))
         host = self.batch_host()
@@ -169,11 +190,14 @@ class BatchBackendTests(SimulatedDispatchTestBase):
                 reply["cluster_capacity"] = {
                     "total_gpus": 688, "free_pods": 2, "total_pods": 43, "pod_gpu": 16,
                     "node_gpu_histogram": {"16": 2, "8": 1}, "active_managed_jobs": 1,
+                    "queue_head_blocked": True, "queue_head_job_id": "external/train", "queue_head_pods": 8,
                 }
+                if "train" in reply["attempts"]:
+                    reply["attempts"]["train"].update(log_tail="", gpu_utilization_pct=80)
             return code, reply
 
         self.adapter.respond = response
-        self.start_run([self.task("train", nodes=2, gpus=16)], {"batch": host})
+        self.start_run([self.task("train", nodes=2, gpus=16, stall_timeout_s=5)], {"batch": host})
         self.adapter.controls["train"] = "running"
         receipt = self.tick(30)
         batch = receipt["host_gpu_summary"]["batch"]
@@ -181,10 +205,31 @@ class BatchBackendTests(SimulatedDispatchTestBase):
         self.assertEqual((batch["total_gpus"], batch["free_gpus"], batch["leased_gpus"],
                           batch["external_busy_gpus"]), (688, 40, 32, 616))
         self.assertEqual((batch["free_pods"], batch["total_pods"], batch["pod_gpu"]), (2, 43, 16))
+        self.assertEqual((batch["queue_head_blocked"], batch["queue_head_job_id"], batch["queue_head_pods"]),
+                         (True, "external/train", 8))
         self.assertEqual(batch["last_attempt_at"], batch["probed_at"])
+        active, = self.status()["active_tasks"]
+        self.assertEqual((active["gpu_utilization_pct"], active["stall_warning"]), (80, "gpu_spin_no_log"))
+        table = self.cli("status", *self.run_args, "--format", "table")
+        self.assertIn("gpu_spin_no_log", table)
+        self.assertIn("external/train", table)
         overview, = self.controller.overview(cluster=str(self.cluster))["hosts"]
         self.assertEqual((overview["total_gpus"], overview["free_gpus"], overview["leased_gpus"],
                           overview["external_busy_gpus"]), (688, 40, 32, 616))
+
+    def test_batch_queue_timeout_keeps_lease_until_adapter_reports_terminal(self):
+        self.start_run([self.task("train", timeout_s=1, queue_timeout_s=20, retry_policy={"max_retries": 0})],
+                       {"batch": self.batch_host()})
+        self.assertFalse(self.tick(20)["preempted"])
+        receipt = self.tick(1)
+        self.assertEqual([action["reason"] for action in receipt["preempted"]], ["queue_timeout"])
+        attempt = self.status()["tasks"]["train"]["attempts"][0]
+        self.assertEqual((attempt["state"], attempt["cancel_reason"]), ("cancelling", "queue_timeout"))
+        self.assertIsNone(attempt["running_started_at"])
+        self.adapter.controls["train"] = "cancelled"
+        self.tick(1)
+        attempt = self.status()["tasks"]["train"]["attempts"][0]
+        self.assertEqual((attempt["state"], attempt["failure_kind"]), ("failed", "task_error"))
 
     def test_cluster_inherits_agents_path_and_validates_probe_mode(self):
         agents_file = self.root / "workspace" / "instructions" / "AGENTS.md"
@@ -331,7 +376,9 @@ class BatchBackendTests(SimulatedDispatchTestBase):
         attempt = current["tasks"]["job"]["attempts"][0]
         self.assertEqual((attempt["external_job_id"], attempt["job_state"]), ("job/job", "succeeded"))
         stripped = {"external_job_id", "job_state", "last_log_line", "last_log_change_at",
-                    "submission_key", "cancel_requested_at", "last_kill_at", "kill_attempts"}
+                    "submission_key", "cancel_requested_at", "last_kill_at", "kill_attempts",
+                    "running_started_at", "last_progress_mtime", "last_progress_bytes", "last_gpu_utilization_pct",
+                    "last_telemetry_at", "last_stall_warning_at", "stall_warning_reason"}
         self.assertEqual(set(attempt) - set(legacy["tasks"]["job"]["attempts"][0]), stripped)
         self.assertEqual(set(current["hosts"]["batch"]) - set(legacy["hosts"]["batch"]),
                          {"mount_error", "next_preflight_at", "preflight_failures", "preflight_error",

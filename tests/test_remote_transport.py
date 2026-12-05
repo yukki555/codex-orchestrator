@@ -554,6 +554,53 @@ class LocalTransportTests(FileTestBase):
         self.assertTrue(result.ok, result.stderr)
         self.assertEqual(result.stdout, "ready")
 
+    def test_probe_progress_bounds_directory_reads_and_counts_process_tree_writes(self):
+        host = replace(self.host, accelerator="cpu")
+        out_dir = self.root / "out"
+        out_dir.mkdir()
+        for index in range(65):
+            path = out_dir / f"shard-{index}"
+            path.write_bytes(b"xx")
+            os.utime(path, (100, 100))
+        extra_dir = self.root / "checkpoints"
+        nested = extra_dir / "nested"
+        nested.mkdir(parents=True)
+        (nested / "ignored").write_bytes(b"nested")
+        (extra_dir / "checkpoint").write_bytes(b"model")
+        metrics = self.root / "metrics.jsonl"
+        metrics.write_bytes(b"abc")
+        stamp = int(time.time()) + 10
+        os.utime(metrics, (stamp, stamp))
+
+        proc = self.root / "proc"
+        for pid, name, parent, written in ((42, "python (trainer)", 1, 100), (43, "tee", 42, 500),
+                                           (44, "worker", 42, 200), (45, "unrelated", 1, 700),
+                                           (46, "gone", 44, None)):
+            pid_dir = proc / str(pid)
+            pid_dir.mkdir(parents=True)
+            (pid_dir / "stat").write_text(f"{pid} ({name}) S {parent} 0 0\n")
+            if written is not None:
+                (pid_dir / "io").write_text(f"rchar: 0\nwrite_bytes: {written}\ncancelled_write_bytes: 7\n")
+
+        def probe_path(value):
+            path = Path(value)
+            return proc / path.relative_to("/proc") if path.is_relative_to("/proc") else path
+
+        request = build_probe_request(host, [{
+            "task_id": "training", "attempt": 1, "pgid": 42, "out_dir": str(out_dir),
+            "attempt_dir": str(self.root / "attempt"), "done_markers": [],
+            "progress_paths": [str(extra_dir), str(metrics), str(self.root / "missing")],
+        }])
+        capture = Mock(return_value="42 42\n43 42\n44 44\n45 45\n46 46\n")
+        with RemoteProbeHarness.isolated_namespace() as namespace:
+            namespace.update(Path=probe_path, capture=capture)
+            payload = namespace["probe"](request)
+        capture.assert_called_once_with(["ps", "-eo", "pid=,pgid="])
+        status = parse_probe_response(host, json.dumps(payload)).attempts["training"]
+        self.assertIsNone(status.log_size)
+        self.assertEqual(status.progress_mtime, stamp)
+        self.assertEqual(status.progress_bytes, 64 * 2 + 5 + 3 + 100 + 200)
+
     def test_local_probe_cpu_and_nvidia_unsupported_fields(self):
         cpu_host = replace(self.host, id="cpu", accelerator="cpu")
         cpu = parse_probe_response(cpu_host, RemoteProbeHarness.run(build_probe_request(cpu_host, [])))

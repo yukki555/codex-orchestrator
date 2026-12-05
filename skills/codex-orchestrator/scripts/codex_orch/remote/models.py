@@ -11,7 +11,7 @@ import shlex
 import sys
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..schema_check import matches_schema, preflight_schema
@@ -419,6 +419,9 @@ class TaskSpec(_JsonRecord):
     workdir: str | None = None
     allow_off_limits: bool = False
     item_output_subdir: str | None = None
+    stall_policy: str = "safe"
+    progress_paths: tuple[str, ...] = ()
+    queue_timeout_s: int | None = None
 
     def __post_init__(self) -> None:
         _validate_id(self.id, "task ID")
@@ -438,10 +441,17 @@ class TaskSpec(_JsonRecord):
         self.explicit_fields = tuple(dict.fromkeys(self.explicit_fields))
         if type(self.allow_shell_errors) is not bool:
             raise ConfigError("allow_shell_errors must be a boolean")
-        for name in ("timeout_s", "stall_timeout_s", "log_stall_grace_s", "max_drain_wait_s"):
+        for name in ("timeout_s", "stall_timeout_s", "log_stall_grace_s", "max_drain_wait_s", "queue_timeout_s"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):
                 raise ConfigError(f"{name} must be a positive integer")
+        if self.stall_policy not in ("safe", "kill_spin", "strict", "warn"):
+            raise ConfigError("stall_policy must be safe, kill_spin, strict, or warn")
+        if not isinstance(self.progress_paths, (list, tuple)) or any(
+            not isinstance(path, str) or not path or "\0" in path for path in self.progress_paths
+        ):
+            raise ConfigError("progress_paths must be a list of non-empty strings without NUL bytes")
+        self.progress_paths = tuple(self.progress_paths)
         for name in ("requires_tags", "excluded_hosts", "depends_on", "done_markers", "pull_excludes"):
             setattr(self, name, tuple(getattr(self, name)))
         if self.allowed_hosts is not None:
@@ -606,6 +616,12 @@ class AttemptProbeStatus(_JsonRecord):
     log_size: int | None = None
     log_mtime: float | None = None
     job_state: str | None = None
+    gpu_utilization_pct: float | None = None
+    gpu_memory_used_mb: int | None = None
+    telemetry_at: float | None = None
+    progress_mtime: float | None = None
+    progress_bytes: int | None = None
+    running_started_at: float | None = None
 
 
 @dataclass
@@ -661,6 +677,13 @@ class TaskAttempt(_JsonRecord):
     cancel_requested_at: float | None = None
     last_kill_at: float | None = None
     kill_attempts: int = 0
+    running_started_at: float | None = None
+    last_progress_mtime: float | None = None
+    last_progress_bytes: int | None = None
+    last_gpu_utilization_pct: float | None = None
+    last_telemetry_at: float | None = None
+    last_stall_warning_at: float | None = None
+    stall_warning_reason: str | None = None
 
 
 @dataclass
@@ -878,11 +901,10 @@ def validate_manifest_against_cluster(manifest: DispatchManifest, cluster: Clust
     return []
 
 
-def render_task_command(
+def _task_template_substitution(
     task: TaskSpec, host: HostConfig, *, run_id: str, out_dir: str, attempt_dir: str,
     gpu_ids: list[int], dep_out_dirs: dict[str, str], inputs_dir: str | None = None,
-) -> str:
-    """Substitute literal values into a trusted shell template with caller-provided quoting."""
+):
     values = {
         **host.vars,
         "task_id": task.id,
@@ -909,6 +931,24 @@ def render_task_command(
             return values[key]
         raise ValidationError(f"Task {task.id!r} has unresolved placeholder {key!r}")
 
+    return substitute
+
+
+def render_progress_paths(task: TaskSpec, host: HostConfig, *, out_dir: str, **options) -> list[str]:
+    substitute = _task_template_substitution(task, host, out_dir=out_dir, **options)
+    return [str(PurePosixPath(out_dir) / _TEMPLATE_TOKEN.sub(substitute, path))
+            for path in task.progress_paths]
+
+
+def render_task_command(
+    task: TaskSpec, host: HostConfig, *, run_id: str, out_dir: str, attempt_dir: str,
+    gpu_ids: list[int], dep_out_dirs: dict[str, str], inputs_dir: str | None = None,
+) -> str:
+    """Substitute literal values into a trusted shell template with caller-provided quoting."""
+    substitute = _task_template_substitution(
+        task, host, run_id=run_id, out_dir=out_dir, attempt_dir=attempt_dir,
+        gpu_ids=gpu_ids, dep_out_dirs=dep_out_dirs, inputs_dir=inputs_dir,
+    )
     command = _TEMPLATE_TOKEN.sub(substitute, task.cmd)
     if task.item_output_subdir is not None:
         item_dir = shlex.quote(f"{out_dir}/{task.item_output_subdir}")
