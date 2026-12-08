@@ -175,6 +175,9 @@ class MonitorMcpTests(TempDirTestCase):
         self.assertIn("window.CodexMonitorRender =", scripts[2])
         self.assertIn("const transport = object(", scripts[3])
         self.assertGreater(html.index("<script>"), html.index('id="status"'))
+        self.assertIn('const detailStorageKey = "codexMonitor.detailCollapsed";', scripts[3])
+        self.assertEqual(html.count('id="detail-toggle"'), 1)
+        self.assertRegex(html, r'id="palette-toggle"[^>]+title="配色主题：Rosé Pine 暮色"')
 
     def test_api_routes_and_conditional_reads(self):
         self.make_data()
@@ -424,8 +427,12 @@ NODE_SDK = r"""
 
 NODE_SCENARIO = r"""
 run(async () => {
+  const preferences = new Map();
+  const storage = { getItem: (key) => preferences.get(key) ?? null,
+    setItem: (key, value) => preferences.set(key, value) };
+  const detailKey = "codexMonitor.detailCollapsed";
   const page = boot(monitorUrl(), null, undefined, (variables) =>
-    variables.get("--background") === "#181818" ? "rgb(24, 24, 24)" : "rgb(250, 250, 250)");
+    variables.get("--background") === "#181818" ? "rgb(24, 24, 24)" : "rgb(250, 250, 250)", storage);
   const { window, ids, document, themeVariables } = page;
   const transport = window.CodexMonitorTransport;
   const mock = window.testMcp;
@@ -437,6 +444,12 @@ run(async () => {
   assert.deepEqual(normalize(mock.capabilities), {});
   assert.equal(mock.registered, true);
   assert.equal(mock.calls.length, 0);
+  assert.equal(document.documentElement.dataset.palette, "rosepine");
+  assert.equal(ids.get("workspace").dataset.detailCollapsed, "false");
+  ids.get("detail-toggle").click();
+  assert.equal(ids.get("workspace").dataset.detailCollapsed, "true");
+  assert.equal(ids.get("sidebar-toggle").disabled, true);
+  assert.equal(preferences.get(detailKey), "true");
   ids.get("refresh").click();
   await settle();
   assert.equal(mock.calls.length, 0);
@@ -462,6 +475,7 @@ run(async () => {
   mock.app.onhostcontextchanged({ theme: "light", styles: { variables: { "--color-background-primary": "#fafafa" } } });
   assert.equal(themeVariables.get("--background"), "#fafafa");
   assert.equal(document.documentElement.dataset.theme, "light");
+  assert.equal(document.documentElement.dataset.palette, "rosepine");
   assert.equal(transport.getInitialTheme().cssVariables["--background"], "#fafafa");
 
   await page.poll();
@@ -523,6 +537,14 @@ run(async () => {
   mock.responses = new Map(Object.entries(fixture.responses));
   await page.poll();
   await settle();
+  assert.equal(ids.get("workspace").dataset.detailCollapsed, "true");
+  assert.equal(preferences.get(detailKey), "true");
+  const [runRow] = ids.get("runs").querySelectorAll("button");
+  assert.equal(runRow.getAttribute("aria-pressed"), "true");
+  runRow.click();
+  assert.equal(ids.get("workspace").dataset.detailCollapsed, "false");
+  assert.equal(ids.get("sidebar-toggle").disabled, false);
+  assert.equal(preferences.get(detailKey), "false");
   const outputBlock = ids.get("timeline").querySelectorAll("div")
     .find((node) => node.classList.contains("command-output-block"));
   const [heading, viewport] = outputBlock.children;

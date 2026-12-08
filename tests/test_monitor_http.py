@@ -373,7 +373,15 @@ class MonitorHTTPTests(TempDirTestCase):
                     "backend": "batch_cli", "ok": True, "probed_at": 100, "last_attempt_at": 100,
                     "free_pods": 0, "total_pods": 43, "pod_gpu": 16, "total_gpus": 688, "free_gpus": 76,
                     "physical_free_pods": 3, "queue_head_blocked": True, "queue_head_pods": 4,
+                    "queue_head_job_id": "secret-job-123",
                     "warning": "Quota queue HoL-blocked by secret-job-123 (4 pods, priority 9, queued since 2026-12-04T14:27:51Z); 3 physical pods idle",
+                    "cluster_capacity": {
+                        "quota_name": f"quota {TOKEN}", "quota_id": "token=private-quota-id",
+                        "gpu_type": f"PPU {TOKEN}",
+                        "node_details": [{"name": f"node {TOKEN}", "state": "password=private-node-state",
+                                          "gpu_type": "secret=private-node-type", "allocated": 0,
+                                          "private": "discarded-node-field"}, {"private": "discarded-node"}],
+                    },
                 },
                 "compute": {
                     "ok": True, "probed_at": 100, "last_attempt_at": 100,
@@ -396,8 +404,41 @@ class MonitorHTTPTests(TempDirTestCase):
                               compute["leased_gpus"]), ("live_dispatch", 2, 1, 1))
             for hidden in (str(run), "private-task", "private-job", "private-log", "secret-job-123", "hidden", TOKEN, "cat "):
                 self.assertNotIn(hidden, json.dumps(payload))
+            dispatch_query = {"scope": "all"}
+            dispatch, dispatch_headers = self.json("/api/dispatch", query=dispatch_query)
+            dispatch_batch = dispatch["runs"][0]["hosts"]["batch"]
+            expected = {
+                "quota_name": "quota [REDACTED]", "quota_id": "[REDACTED]", "gpu_type": "PPU [REDACTED]",
+                "node_details": [{"name": "node [REDACTED]", "state": "[REDACTED]", "gpu_type": "[REDACTED]",
+                                  "total": None, "allocated": 0, "free": None}],
+            }
+            for row in (batch, dispatch_batch):
+                self.assertEqual({key: row[key] for key in expected}, expected)
+                self.assertNotIn("queue_head_job_id", row)
+                for hidden in ("secret-job-123", "private-quota-id", "private-node", "discarded-node", TOKEN):
+                    self.assertNotIn(hidden, json.dumps(row))
+
+            batch_observation = summary["host_gpu_summary"]["batch"]
+            batch_observation["queue_head_job_id"] = "different-private-job"
+            batch_observation["warning"] = batch_observation["warning"].replace("secret-job-123", "different-private-job")
+            batch_observation["cluster_capacity"]["node_details"][0]["private"] = "new-private-field"
+            batch_observation["cluster_capacity"]["node_details"].append({"private": "new-private-node"})
+            summary_path = run / "summary.json"
+            summary_path.write_text(json.dumps(summary))
+            for path, query, etag in (("/api/gpu", {}, headers["ETag"]),
+                                      ("/api/dispatch", dispatch_query, dispatch_headers["ETag"])):
+                conditional = {"If-None-Match": etag}
+                self.get(path, query=query, status=304, headers=conditional)
+            batch_observation["cluster_capacity"]["node_details"][0]["free"] = 2
+            summary_path.write_text(json.dumps(summary))
+            for path, query, etag in (("/api/gpu", {}, headers["ETag"]),
+                                      ("/api/dispatch", dispatch_query, dispatch_headers["ETag"])):
+                response_headers, _ = self.get(path, query=query, headers={"If-None-Match": etag})
+                self.assertNotEqual(response_headers["ETag"], etag)
+
+            _, headers = self.json("/api/gpu")
             summary["active_tasks"][0]["last_log_line"] = "new private output"
-            (run / "summary.json").write_text(json.dumps(summary))
+            summary_path.write_text(json.dumps(summary))
             self.get("/api/gpu", status=304, headers={"If-None-Match": headers["ETag"]})
         self.gpu_launcher.assert_not_called()
 
@@ -1432,6 +1473,86 @@ run(async () => {
                 error, _ = self.json(path, token=None, status=404)
                 self.assertEqual(error, {"error": "not_found"})
 
+    def test_gpu_renderer_projects_quota_and_nodes_without_hiding_cpu_outages(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const { ids, window, document } = boot(monitorUrl());
+  await settle();
+  const gpu = ids.get("gpu-content");
+  const byClass = (root, tag, cls) => root.querySelectorAll(tag).filter((node) => node.classList.contains(cls));
+  const host = (id) => byClass(gpu, "details", "gpu-host").find((row) => row.dataset.hostId === id);
+  const batch = { backend: "batch_cli", accelerator: "ppu", reachable: true, source: "probe_cache",
+    probed_at: Date.now() / 1000, free_pods: 1, pod_gpu: 8, hardware_label: "fallback" };
+  const node = { name: "node-1", state: "Ready", gpu_type: "ZW810E", total: 8, allocated: 0, free: 8 };
+  const cpu = { ...batch, accelerator: "cpu", free_pods: 9 };
+  const hosts = [
+    { ...batch, host_id: "legacy", gpu_type: "PPU" },
+    { ...batch, host_id: "alpha", quota_name: "Training", quota_id: "quota-alpha", gpu_type: "PPU-ZW810E",
+      node_details: [node], free_pods: 0, physical_free_pods: 3, free_gpus: 26, queue_head_blocked: true,
+      queue_head_pods: 4, warning: "Queue head-of-line blocked" },
+    { ...batch, host_id: "beta", quota_name: "Training", quota_id: "Training", gpu_type: "ZW810E" },
+    { ...cpu, host_id: "cpu-down", reachable: false },
+    { ...cpu, host_id: "cpu-unprobed", reachable: null, source: "unprobed", endpoint_configured: true },
+    { ...cpu, host_id: "cpu-idle" },
+    { ...cpu, host_id: "cpu-active", active_managed_jobs: 1 },
+  ];
+  const probes = [];
+  const render = () => window.CodexMonitorRender.syncGpuPanel(gpu, { hosts }, { onProbeHost: (id) => probes.push(id) });
+  render();
+  const drawer = byClass(gpu, "details", "gpu-collapsed")[0];
+  assert.equal(drawer.children[0].textContent, "其余 3 个节点 · 1 不可达 · 1 未探测 · 1 CPU 配额");
+  assert.equal(drawer.children[0].children[0].dataset.tone, "bad");
+  assert.deepEqual(drawer.children[1].children.map((row) => row.dataset.hostId), ["cpu-down", "cpu-unprobed", "cpu-idle"]);
+  assert.equal(host("cpu-active").parentNode, gpu);
+  const metric = (id) => byClass(host(id), "span", "gpu-sub")[0].textContent;
+  assert.equal(metric("cpu-idle"), "CPU 配额 · 无 GPU/PPU");
+  assert.equal(metric("cpu-down"), "不可达");
+  assert.equal(metric("cpu-unprobed"), "未探测");
+  const chip = (id) => byClass(host(id), "span", "gpu-chip")[0].textContent;
+  assert.equal(chip("legacy"), "PPU·DLC");
+  assert.equal(chip("alpha"), "PPU-ZW810E·DLC");
+  assert.equal(chip("beta"), "PPU·ZW810E·DLC");
+  assert.doesNotMatch(host("legacy").textContent, /节点详情/);
+
+  for (const id of ["alpha", "beta"]) {
+    const row = host(id);
+    const [name] = byClass(row, "strong", "gpu-host-name");
+    assert.equal(name.textContent, "Training");
+    assert.equal(name.title, id);
+    const [meta] = byClass(row, "div", "dispatch-meta");
+    assert.match(meta.textContent, new RegExp(`^${id} · DLC 集群 · 探测缓存 · 刚刚`));
+    assert.equal(meta.textContent.includes("quota-alpha"), id === "alpha");
+    assert.doesNotMatch(meta.textContent, /Training/);
+    byClass(row, "button", "gpu-host-probe")[0].click();
+  }
+  assert.deepEqual(probes, ["alpha", "beta"]);
+  const alpha = host("alpha");
+  assert.equal(metric("alpha"), "0 可调度（3 空Pod被队头阻塞） · 2 碎片");
+  const [alert] = byClass(alpha, "div", "dispatch-alert");
+  assert.equal(alert.textContent, "队列队头阻塞：队头外部作业需 4 Pod，3 台物理空节点暂不可调度");
+  assert.equal(alert.dataset.tone, "warm");
+  alpha.open = true;
+  const nodeList = () => byClass(alpha, "details", "gpu-node-list")[0];
+  const details = nodeList();
+  const summary = details.children[0];
+  assert.equal(summary.textContent, "节点详情");
+  assert.equal(byClass(details, "div", "gpu-node-line")[0].textContent, "node-1 · Ready · ZW810E · 总计 8 · 已分配 0 · 空闲 8");
+  details.open = true;
+  summary.focus();
+  summary.focus = () => assert.fail("A stable node summary should keep focus during refresh");
+  node.free = 3;
+  render();
+  assert.equal(nodeList(), details);
+  assert.equal(details.children[0], summary);
+  assert.equal(details.open, true);
+  assert.equal(document.activeElement, summary);
+  assert.match(details.textContent, /空闲 3/);
+  hosts[1].node_details = [];
+  render();
+  assert.equal(nodeList(), undefined);
+});
+""")
+
     def test_static_assets_csp_and_dom_sinks(self):
         for route, filename, mime in (
             ("/", "index.html", "text/html; charset=utf-8"),
@@ -1456,6 +1577,20 @@ run(async () => {
                     self.assertNotRegex(body, rb"\bdocument\s*\.\s*write\b|\bnew\s+Function\b")
                     self.assertNotRegex(body, rb"\bdocumentElement\.style\b|\bsetAttribute\(\s*['\"](?:style|on\w+)['\"]")
                     self.assertNotRegex(body, rb"\bcssText\b")
+
+    def test_sidecar_views_and_initial_palette_markup(self):
+        config = json.loads((SIDECAR / "sidecar.json").read_text())
+        self.assertEqual(config["args"], ["-I", "-B", "server.py"])
+        self.assertEqual(config["ui_config"]["views"], [
+            {"path": "/", "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE", "title": "Codex Monitor"}
+        ])
+        _, body = self.get("/", token=None)
+        html = body.decode()
+        self.assertRegex(html, r'id="palette-toggle"[^>]+title="配色主题：Rosé Pine 暮色"')
+        self.assertRegex(html, r'data-palette="rosepine" aria-checked="true"[^>]*>[^<]*(?:<span[^>]*>[^<]*</span>\s*){2}'
+                               r'<span class="palette-tag">默认</span>')
+        self.assertRegex(html, r'data-palette="linear" aria-checked="false"[^>]*>[^<]*(?:<span[^>]*>[^<]*</span>\s*){2}'
+                               r'<span class="palette-tag">跟随宿主</span>')
 
     def test_stylesheet_namespaces_monitor_tokens_and_maps_host_theme(self):
         _, body = self.get("/static/style.css", token=None)
@@ -1562,12 +1697,13 @@ run(async () => {
   const menu = page.ids.get("palette-menu");
   const picker = toggle.parentNode;
   assert.equal(picker.className, "palette-picker");
-  assert.deepEqual(picker.parentNode.children, [page.ids.get("scopes"), picker, page.ids.get("refresh")]);
+  assert.deepEqual(picker.parentNode.children, [page.ids.get("scopes"), picker, page.ids.get("detail-toggle"),
+    page.ids.get("refresh")]);
   assert.equal(menu.parentNode, picker);
   assert.equal(menu.attributes.role, "menu");
   assert.equal(toggle.attributes["aria-haspopup"], "menu");
   assert.equal(toggle.attributes["aria-controls"], "palette-menu");
-  assertPalette(page, "linear");
+  assertPalette(page, "rosepine");
   assertMenu(page, false);
 
   for (const palette of ["atelier", "dawn", "champagne", "rosepine", "linear"]) {
@@ -1599,7 +1735,7 @@ run(async () => {
   toggle.click();
   assertMenu(page, false);
 
-  for (const [preference, expected] of [["champagne", "champagne"], ["warm", "atelier"], ["toString", "linear"]]) {
+  for (const [preference, expected] of [["champagne", "champagne"], ["warm", "atelier"], ["toString", "rosepine"]]) {
     stored.set(key, preference);
     const reloaded = bootWithStorage();
     assertPalette(reloaded, expected);
@@ -2233,10 +2369,18 @@ run(async () => {
         fullscreen = rules("@media (width >= 1240px)")
         self.assertIn("clamp(296px, 22vw, 356px) minmax(0, 1fr) clamp(328px, 24vw, 400px)", fullscreen)
         self.assertIn('> .infra-rail { grid-column: 2; }', fullscreen)
+        self.assertIn('.workspace[data-detail-collapsed="true"] > .infra-rail { grid-column: 2; }', fullscreen)
+        self.assertRegex(fullscreen, r'data-detail-collapsed="true"\]\s*\{\s*'
+                                     r'grid-template-columns: minmax\(0, 1fr\) clamp\(328px, 24vw, 400px\);')
         medium = rules("@media (width >= 720px) and (width < 1240px)")
         self.assertIn("max-height: 44vh;", medium)
         self.assertIn('> .infra-rail { display: none; }', medium)
+        self.assertIn('.workspace[data-detail-collapsed="true"] { grid-template-columns: minmax(0, 1fr); }', medium)
+        self.assertIn('> :is(#detail, #dispatch-detail, #detail-empty) { display: none; }',
+                      rules("@media (width >= 720px)"))
         narrow = rules("@media (width < 720px)")
+        self.assertIn('#sidebar-toggle, #detail-toggle { display: none; }', narrow)
+        self.assertNotIn('data-detail-collapsed', narrow)
         self.assertIn('.sidebar[data-open="true"] ~ :is(.detail-pane, .detail-empty)', narrow)
         self.assertIn('.sidebar[data-open="false"] ~ .infra-rail { display: none; }', narrow)
         self.assertIn(".metrics-grid", rules("@container detail (min-width: 740px)"))
@@ -2309,6 +2453,164 @@ run(async () => {
 });
 """)
 
+    def test_detail_collapse_persists_only_on_explicit_actions(self):
+        _, history = self.add_run(phase="done")
+        dispatch = self.temp / "dispatch"
+        dispatch.mkdir()
+        registry = self.registry.parents[1] / "dispatch_runs.json"
+        registry.write_text(json.dumps({"runs": {"dispatch": {
+            "run_dir": str(dispatch), "conversation_id": "cid",
+        }}}))
+        active = None
+
+        def launch():
+            nonlocal active
+            _, active = self.add_run(2)
+
+        def clear_runs():
+            for directory in (history, active):
+                (directory / "live.json").unlink()
+
+        self.run_node_monitor(r"""
+run(async () => {
+  const detailKey = "codexMonitor.detailCollapsed";
+  const sidebarKey = "codexMonitor.sidebarCollapsed";
+  const stored = new Map([[sidebarKey, "true"]]);
+  const writes = [];
+  const storage = { getItem: (key) => stored.get(key) ?? null, setItem(key, value) {
+    writes.push([key, value]);
+    stored.set(key, value);
+  } };
+  const bootWithStorage = (storage, width = 900) => boot(monitorUrl(), undefined, undefined, undefined, storage,
+    (query) => ({ matches: query === "(width < 720px)" ? width < 720 : width >= 1240 }));
+  const verify = ({ ids }, collapsed, sidebarCollapsed = false) => {
+    const detail = ids.get("detail-toggle");
+    const sidebar = ids.get("sidebar-toggle");
+    const label = collapsed ? "展开任务详情" : "收起任务详情";
+    assert.equal(ids.get("workspace").dataset.detailCollapsed, String(collapsed));
+    assert.equal(detail.getAttribute("aria-expanded"), String(!collapsed));
+    assert.equal(detail.getAttribute("aria-controls"), "detail dispatch-detail detail-empty");
+    assert.equal(detail.getAttribute("aria-label"), label);
+    assert.equal(detail.title, label);
+    assert.equal(sidebar.disabled, collapsed);
+    assert.equal(sidebar.getAttribute("aria-expanded"), String(!sidebarCollapsed));
+    assert.equal(ids.get("workspace").dataset.sidebarCollapsed, String(sidebarCollapsed));
+  };
+  const denied = bootWithStorage({ getItem() { throw Error("denied"); }, setItem() { throw Error("denied"); } });
+  verify(denied, false);
+  denied.ids.get("detail-toggle").click();
+  verify(denied, true);
+  denied.ids.get("detail-toggle").click();
+  verify(denied, false);
+  const absent = boot(monitorUrl());
+  verify(absent, false);
+  const first = bootWithStorage(storage);
+  verify(first, false, true);
+  await settle();
+  assert.deepEqual(writes, []);
+  first.ids.get("detail-toggle").click();
+  verify(first, true);
+  first.ids.get("sidebar-toggle").click();
+  assert.deepEqual(writes, [[detailKey, "true"]]);
+  assert.equal(stored.get(sidebarKey), "true");
+
+  const page = bootWithStorage(storage, 1240);
+  const { ids } = page;
+  const toggle = ids.get("detail-toggle");
+  const rows = () => ids.get("runs").querySelectorAll("button");
+  const selected = () => rows().find((row) => row.getAttribute("aria-pressed") === "true");
+  verify(page, true);
+  await settle();
+  const history = selected().dataset.runId;
+  assert.equal(ids.get("reply").hidden, false);
+  bridge({ action: "launch" });
+  await page.poll();
+  await settle();
+  const active = selected().dataset.runId;
+  assert.notEqual(active, history);
+  verify(page, true);
+  assert.deepEqual(writes, [[detailKey, "true"]]);
+
+  selected().click();
+  verify(page, false, true);
+  assert.equal(selected().dataset.runId, active);
+  ids.get("tab-artifacts").click();
+  ids.get("artifacts").scrollTop = 45;
+  toggle.click();
+  verify(page, true);
+  ids.get("artifacts").scrollTop = 0;
+  selected().click();
+  verify(page, false, true);
+  assert.equal(selected().dataset.runId, active);
+  assert.equal(ids.get("artifacts").hidden, false);
+  assert.equal(ids.get("artifacts").scrollTop, 45);
+  toggle.click();
+  verify(page, true);
+  ids.get("artifacts").scrollTop = 0;
+  toggle.click();
+  verify(page, false, true);
+  assert.equal(ids.get("artifacts").scrollTop, 45);
+  assert.equal(ids.get("artifacts").hidden, false);
+
+  toggle.click();
+  rows().find((row) => row.dataset.runId === history).click();
+  verify(page, false, true);
+  toggle.click();
+  const banner = ids.get("live-banner");
+  assert.equal(banner.hidden, false);
+  banner.click();
+  verify(page, false, true);
+  assert.equal(selected().dataset.runId, active);
+
+  toggle.click();
+  const mobile = bootWithStorage(storage, 719);
+  await settle();
+  const switcher = mobile.ids.get("switcher-bar");
+  assert.equal(mobile.ids.get("detail").hidden, false);
+  assert.equal(switcher.getAttribute("aria-expanded"), "false");
+  switcher.click();
+  assert.equal(mobile.ids.get("sidebar").dataset.open, "true");
+  mobile.ids.get("runs").querySelectorAll("button")[0].focus();
+  let escapeHandled = false;
+  mobile.window.dispatch("keydown", { key: "Escape", preventDefault() { escapeHandled = true; } });
+  assert.equal(escapeHandled, true);
+  assert.equal(mobile.ids.get("sidebar").dataset.open, "false");
+  assert.equal(mobile.document.activeElement, switcher);
+  verify(mobile, true);
+  assert.equal(stored.get(detailKey), "true");
+
+  const card = () => ids.get("dispatch-content").querySelectorAll("button")
+    .find((node) => node.className === "dispatch-card");
+  card().click();
+  verify(page, false, true);
+  assert.equal(ids.get("dispatch-detail").hidden, false);
+  ids.get("dispatch-tab-paths").click();
+  ids.get("dispatch-paths").scrollTop = 50;
+  toggle.click();
+  ids.get("dispatch-paths").scrollTop = 0;
+  card().click();
+  verify(page, false, true);
+  assert.equal(ids.get("dispatch-paths").hidden, false);
+  assert.equal(ids.get("dispatch-paths").scrollTop, 50);
+  toggle.click();
+  const writeCount = writes.length;
+  bridge({ action: "removeDispatch" });
+  await page.poll();
+  await settle();
+  assert.equal(ids.get("dispatch-detail").hidden, true);
+  assert.equal(selected().dataset.runId, active);
+  verify(page, true);
+  bridge({ action: "clearRuns" });
+  await page.poll();
+  await settle();
+  assert.equal(ids.get("detail-empty").hidden, false);
+  verify(page, true);
+  assert.equal(writes.length, writeCount);
+  assert.equal(stored.get(detailKey), "true");
+  assert.equal(stored.get(sidebarKey), "true");
+});
+""", {"launch": launch, "removeDispatch": registry.unlink, "clearRuns": clear_runs})
+
     def test_shipped_monitor_timeline_order_filters_and_smart_scroll(self):
         _, directory = self.add_run()
         events = directory / "events.jsonl"
@@ -2367,15 +2669,20 @@ run(async () => {
   assert.equal(fileChange.textContent, "updatea.py");
   assert.equal(fileChange.querySelectorAll("span")[0].dataset.tone, "live");
   const shell = visible()[1];
+  assert.equal(shell.dataset.tone, "good");
   assert.deepEqual(shell.children.map((node) => node.tag), ["details", "button"]);
   const [command] = shell.children;
   assert.equal(command.querySelectorAll("summary")[0].querySelectorAll("button").length, 0);
+  assert.equal(command.querySelectorAll("summary")[0].querySelectorAll("span").filter((el) => el.classList.contains("status-dot")).length, 0);
   assert.match(command.querySelectorAll("summary")[0].textContent, /\$echo hi.*退出码 0.*3 B/);
   assert.doesNotMatch(command.querySelectorAll("summary")[0].textContent, /\/bin\/zsh/);
   command.open = true;
   assert.equal(command.querySelectorAll("pre")[0].textContent, '/bin/zsh -lc "echo hi"');
   assert.equal(command.querySelectorAll("pre")[1].textContent, "hi\n");
-  assert.match(visible()[0].querySelectorAll("summary")[0].textContent, /思考摘要 · Plan approach/);
+  assert.equal(visible()[0].tag, "div");
+  assert.equal(visible()[0].querySelectorAll("summary").length, 0);
+  assert.doesNotMatch(visible()[0].textContent, /思考摘要/);
+  assert.match(visible()[0].querySelectorAll("p")[0].textContent, /Plan approach/);
   assert.match(visible()[0].querySelectorAll("p")[0].textContent, /Extra reasoning/);
   assert.equal(visible()[3].children[0].querySelectorAll("button")[0].textContent, "复制");
   assert.equal(visible()[3].querySelectorAll("pre")[0].textContent, "Example error");
@@ -2383,6 +2690,7 @@ run(async () => {
   const [active] = ids.get("active-commands").children;
   assert.equal(active.tag, "details");
   assert.equal(active.className, "active-cmd");
+  assert.equal(active.children[0].querySelectorAll("span").filter((el) => el.classList.contains("status-dot")).length, 1);
   assert.match(active.children[0].textContent, /\$sleep 20运行中$/);
   active.open = true;
   assert.equal(active.querySelectorAll("pre")[0].textContent, "/bin/bash -c 'sleep 20'");
@@ -2864,17 +3172,19 @@ run(async () => {
 });
 """)
 
-    def test_reasoning_renders_plain_preview_and_markdown_body(self):
+    def test_reasoning_renders_inline_markdown_without_disclosure(self):
         self.run_node_monitor(r"""
 run(async () => {
   const page = boot(monitorUrl());
   await settle();
   const R = page.window.CodexMonitorRender;
   const reasoning = R.renderEvent({ kind: "reasoning", text: "**Plan**\n\nCheck `render.js`." });
-  const [summary, body] = reasoning.children;
-  assert.equal(reasoning.open, false);
-  assert.equal(summary.textContent, "思考摘要 · Plan");
-  assert.equal(body.className, "event-body reasoning-body");
+  assert.equal(reasoning.tag, "div");
+  assert.equal(reasoning.className, "event-row event-reasoning");
+  assert.equal(reasoning.querySelectorAll("summary").length, 0);
+  assert.doesNotMatch(reasoning.textContent, /思考摘要/);
+  const [body] = reasoning.children;
+  assert.equal(body.className, "reasoning-body");
   const [markdown] = body.children;
   assert.equal(markdown.className, "markdown");
   assert.equal(markdown.querySelectorAll("strong")[0].textContent, "Plan");
@@ -2882,18 +3192,21 @@ run(async () => {
   assert.equal(body.children.length, 1);
 
   const leadingBlanks = R.renderEvent({ kind: "reasoning", text: "\n\n**Plan**\n\nBody" });
-  assert.equal(leadingBlanks.children[0].textContent, "思考摘要 · Plan");
-  assert.equal(leadingBlanks.children[1].querySelectorAll("p").at(-1).textContent, "Body");
+  assert.equal(leadingBlanks.querySelectorAll("strong")[0].textContent, "Plan");
+  assert.equal(leadingBlanks.querySelectorAll("p").at(-1).textContent, "Body");
 
   const heading = R.renderEvent({ kind: "reasoning", text: "**Factoring n²+n−2**" });
-  assert.equal(heading.children[0].textContent, "思考摘要 · Factoring n²+n−2");
-  assert.equal(heading.children[1].querySelectorAll("strong")[0].textContent, "Factoring n²+n−2");
+  assert.equal(heading.querySelectorAll("strong")[0].textContent, "Factoring n²+n−2");
 
   const truncated = R.renderEvent({ kind: "reasoning", text: "*Check* `render.js`", truncated: true });
-  assert.equal(truncated.children[0].textContent, "思考摘要 · Check render.js");
-  const note = truncated.children[1].children.at(-1);
+  assert.equal(truncated.querySelectorAll("em")[0].textContent, "Check");
+  const note = truncated.children[0].children.at(-1);
   assert.equal(note.textContent, "已截断");
   assert.equal(note.dataset.tone, "warm");
+
+  const failedCmd = R.renderEvent({ kind: "command_completed", command: "false", exit_code: 1, output_bytes: 0 });
+  assert.equal(failedCmd.dataset.tone, "warm");
+  assert.equal(failedCmd.querySelectorAll("span").filter((el) => el.classList.contains("status-dot")).length, 0);
 });
 """)
 
@@ -2917,12 +3230,11 @@ run(async () => {
   await settle();
   const R = page.window.CodexMonitorRender;
   const reasoning = R.renderEvent({ kind: "reasoning", text: String.raw`Check \(x^2\) and $y_1$.` });
-  const [summary, body] = reasoning.children;
-  assert.equal(summary.textContent, "思考摘要 · Check x^2 and y_1.");
-  assert.equal(summary.querySelectorAll("math").length, 0);
+  const [body] = reasoning.children;
+  assert.equal(reasoning.tag, "div");
   assert.equal(body.querySelectorAll("math").length, 2);
   const displayReasoning = R.renderEvent({ kind: "reasoning", text: "$$\nx^2+y^2\n$$" });
-  assert.equal(displayReasoning.children[0].textContent, "思考摘要 · x^2+y^2");
+  assert.equal(displayReasoning.querySelectorAll("math").length, 1);
 
   button(page, "detail-tabs", "tab", "reply").click();
   await settle();

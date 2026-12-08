@@ -24,14 +24,14 @@
           <button type="button" data-scope="all" aria-pressed="false">本机全部</button>
         </div>
         <div class="palette-picker">
-          <button id="palette-toggle" class="icon-button palette-toggle" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="palette-menu" aria-label="切换配色主题" title="配色主题：Linear 精密">
+          <button id="palette-toggle" class="icon-button palette-toggle" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="palette-menu" aria-label="切换配色主题" title="配色主题：Rosé Pine 暮色">
             <span class="palette-swatch" aria-hidden="true"></span>
           </button>
           <div id="palette-menu" class="palette-menu" role="menu" aria-label="配色主题" hidden>
-            <button type="button" class="palette-option" role="menuitemradio" data-palette="linear" aria-checked="true" tabindex="-1">
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="linear" aria-checked="false" tabindex="-1">
               <span class="palette-chip" data-swatch="linear" aria-hidden="true"></span>
               <span class="palette-name">Linear 精密</span>
-              <span class="palette-tag">默认</span>
+              <span class="palette-tag">跟随宿主</span>
             </button>
             <button type="button" class="palette-option" role="menuitemradio" data-palette="atelier" aria-checked="false" tabindex="-1">
               <span class="palette-chip" data-swatch="atelier" aria-hidden="true"></span>
@@ -48,13 +48,14 @@
               <span class="palette-name">香槟黑曜石</span>
               <span class="palette-tag">暗暖</span>
             </button>
-            <button type="button" class="palette-option" role="menuitemradio" data-palette="rosepine" aria-checked="false" tabindex="-1">
+            <button type="button" class="palette-option" role="menuitemradio" data-palette="rosepine" aria-checked="true" tabindex="-1">
               <span class="palette-chip" data-swatch="rosepine" aria-hidden="true"></span>
               <span class="palette-name">Rosé Pine 暮色</span>
-              <span class="palette-tag">暗暖</span>
+              <span class="palette-tag">默认</span>
             </button>
           </div>
         </div>
+        <button id="detail-toggle" class="icon-button" type="button" aria-controls="detail dispatch-detail detail-empty" aria-expanded="true" aria-label="收起任务详情" title="收起任务详情"></button>
         <button id="refresh" class="icon-button" type="button" aria-label="刷新" title="刷新"></button>
       </div>
     </header>
@@ -64,7 +65,7 @@
       <span id="switcher-count" class="pill">0 项</span>
       <span class="chevron" aria-hidden="true"></span>
     </button>
-    <main id="workspace" class="workspace" data-sidebar-collapsed="false">
+    <main id="workspace" class="workspace" data-sidebar-collapsed="false" data-detail-collapsed="false">
       <aside id="sidebar" class="sidebar" data-open="true" aria-label="任务列表">
         <div class="sidebar-tools">
           <div class="sidebar-heading">

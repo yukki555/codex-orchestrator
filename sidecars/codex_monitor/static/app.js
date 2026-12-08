@@ -63,7 +63,11 @@ let userPinnedHistory = false;
 let drawerOpen = false;
 let sidebarCollapsed = false;
 try { sidebarCollapsed = localStorage.getItem("codexMonitor.sidebarCollapsed") === "true"; } catch {}
-let palette = "linear";
+const detailStorageKey = "codexMonitor.detailCollapsed";
+let detailCollapsed = false;
+try { detailCollapsed = localStorage.getItem(detailStorageKey) === "true"; } catch {}
+let detailScroll = null;
+let palette = "rosepine";
 try {
   const stored = localStorage.getItem(paletteStorageKey);
   if (stored === "warm") {
@@ -234,11 +238,40 @@ function showLoadMore() {
 
 function showSidebarState() {
   const toggle = $("sidebar-toggle");
-  $("workspace").dataset.sidebarCollapsed = String(sidebarCollapsed);
-  toggle.setAttribute("aria-expanded", String(!sidebarCollapsed));
-  const label = sidebarCollapsed ? "展开左侧看板" : "折叠左侧看板";
+  const collapsed = sidebarCollapsed && !detailCollapsed;
+  $("workspace").dataset.sidebarCollapsed = String(collapsed);
+  toggle.disabled = detailCollapsed;
+  toggle.setAttribute("aria-expanded", String(!collapsed));
+  const label = collapsed ? "展开左侧看板" : "折叠左侧看板";
   toggle.setAttribute("aria-label", label);
   toggle.title = label;
+}
+
+function showDetailState() {
+  const toggle = $("detail-toggle");
+  const label = detailCollapsed ? "展开任务详情" : "收起任务详情";
+  $("workspace").dataset.detailCollapsed = String(detailCollapsed);
+  toggle.setAttribute("aria-expanded", String(!detailCollapsed));
+  toggle.setAttribute("aria-label", label);
+  toggle.title = label;
+  showSidebarState();
+}
+
+function setDetailCollapsed(collapsed) {
+  if (detailCollapsed === collapsed) return;
+  detailCollapsed = collapsed;
+  try { localStorage.setItem(detailStorageKey, String(collapsed)); } catch {}
+  const narrow = window.matchMedia?.("(width < 720px)").matches;
+  if (detailCollapsed && !narrow) {
+    const panel = state.selection.kind === "dispatch" ? dispatchPanels.find((panel) => !panel.hidden)
+      : $(activeTab === "stream" ? "stream-scroll" : activeTab);
+    if (panel) detailScroll = { selection: state.selection, panel, top: panel.scrollTop };
+  }
+  showDetailState();
+  if (!detailCollapsed) {
+    if (!narrow && detailScroll?.selection === state.selection) detailScroll.panel.scrollTop = detailScroll.top;
+    detailScroll = null;
+  }
 }
 
 function showSwitcher(run = selectedRun()) {
@@ -633,6 +666,7 @@ function resetView(previousView) {
 function selectRun(id, { userInitiated = false } = {}) {
   const run = runs.find(({ run_id }) => run_id === id);
   if (userInitiated) {
+    if (run) setDetailCollapsed(false);
     userPinnedHistory = Boolean(run && terminal(run));
     drawerOpen = false;
   }
@@ -997,9 +1031,10 @@ function showDispatchDetail(run) {
   R.updateDispatchTimes($("dispatch-detail"), Date.now() / 1000);
 }
 
-function selectDispatch(key) {
+function selectDispatch(key, { userInitiated = false } = {}) {
   const run = state.dispatchPayload?.runs.find((candidate) => R.dispatchKey(candidate) === key);
   if (!run) return;
+  if (userInitiated) setDetailCollapsed(false);
   const previousId = codexSelectionId();
   detailRequest?.abort();
   artifactRequest?.abort();
@@ -1052,7 +1087,8 @@ async function pollDispatch() {
     const content = $("dispatch-content");
     const focused = document.activeElement;
     const focusedKey = content.contains(focused) ? focused?.dataset.dispatchKey : null;
-    dispatchList = R.renderDispatch(payload, selectDispatch, dispatchList?.archive.open);
+    dispatchList = R.renderDispatch(payload, (key) => selectDispatch(key, { userInitiated: true }),
+      dispatchList?.archive.open);
     content.replaceChildren(dispatchList.root);
     $("dispatch-count").textContent = String(payload.active_count ?? 0);
     $("dispatch-count").dataset.active = String(payload.active_count > 0);
@@ -1435,7 +1471,10 @@ sidebarToggle.addEventListener("click", () => {
   try { localStorage.setItem("codexMonitor.sidebarCollapsed", String(sidebarCollapsed)); } catch {}
   showSidebarState();
 });
-showSidebarState();
+const detailToggle = $("detail-toggle");
+detailToggle.append(R.icon("detail"));
+detailToggle.addEventListener("click", () => setDetailCollapsed(!detailCollapsed));
+showDetailState();
 showPalette();
 paletteToggle.addEventListener("click", () => setPaletteMenuOpen(paletteMenu.hidden));
 paletteToggle.addEventListener("keydown", (event) => {

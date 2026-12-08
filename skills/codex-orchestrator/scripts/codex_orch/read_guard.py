@@ -1,4 +1,4 @@
-"""Keep large whole-file tool results out of the main conversation."""
+"""Guard large whole-file and oversized slice reads."""
 
 import json
 import os
@@ -101,8 +101,6 @@ def evaluate_read_guard(payload, *, environ=None):
         user_input = payload.get("lastUserInput") or payload.get("last_user_input")
         if isinstance(user_input, str) and SKIP_READ_GUARD_RE.search(user_input):
             return allow
-        if is_child_payload(payload):
-            return allow
         if "/handoff/" in path or path.endswith("/handoff") or _is_exempt_path(path, source):
             return allow
         if os.path.splitext(path)[1].lower() in _BINARY_EXTENSIONS:
@@ -164,10 +162,12 @@ def evaluate_read_guard(payload, *, environ=None):
                 f"请用 StartLine/EndLine 限定范围（通常 <= 200 行，"
                 f"护栏硬上限为 <= {max_span} 行且 <= {max_slice:,} 字节），或"
             )
+        if is_child_payload(payload):
+            extraction = "用 ag-peek outline/symbol、rg 或简短的 python3 命令提取所需片段或统计摘要。"
+        else:
+            extraction = f"用 rg 或简短的 python3 命令提取所需片段或统计摘要。{RESEARCH_ROUTING}"
         reason = (
-            f"`{os.path.basename(path)}` 大小为 {size / 1024:.1f} KB{line_count}。{guidance}"
-            "用 rg 或简短的 python3 命令提取所需片段或统计摘要。"
-            f"{RESEARCH_ROUTING}"
+            f"`{os.path.basename(path)}` 大小为 {size / 1024:.1f} KB{line_count}。{guidance}{extraction}"
             "确需全文时，可设置 CODEX_READ_GUARD=off，或由用户明确要求“全文读取”。"
         )
         return {"decision": "deny", "reason": reason}

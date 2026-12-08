@@ -31,6 +31,7 @@ _CREDENTIAL = re.compile(
     r"""(?i)(?<![\w-])["']?(?:x-sidecar-token|(?:[\w-]+[_-])?(?:token|api[_-]key|password|secret))"""
     r"""["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;]+)"""
 )
+_QUEUE_HOL_WARNING = re.compile(r"^(?:Queue head-of-line blocked|Quota queue HoL-blocked\b[^|]*)$")
 
 
 def object_fields(value):
@@ -82,6 +83,10 @@ def safe_text(value, limit=None, *, secret=None):
         value = value.replace(secret, "[REDACTED]")
     value = _CREDENTIAL.sub("[REDACTED]", redact_secrets(value))
     return value[:limit] if limit is not None else value
+
+
+def is_queue_hol_warning(value):
+    return isinstance(value, str) and _QUEUE_HOL_WARNING.fullmatch(value.strip()) is not None
 
 
 def compact_tasks(rows, fields, limit=None, *, secret=None):
@@ -278,6 +283,28 @@ def external_busy_gpus(total, free, leased):
     return None
 
 
+def monitor_metadata(source, *, fallback=None, secret=None):
+    fallback = object_fields(fallback)
+    result = {
+        key: safe_text(source.get(key), 128, secret=secret)
+        or safe_text(fallback.get(key), 128, secret=secret) or None
+        for key in ("quota_name", "quota_id", "gpu_type")
+    }
+    rows = source.get("node_details")
+    if not isinstance(rows, list) or not rows:
+        rows = fallback.get("node_details")
+    details = []
+    for row in rows[:128] if isinstance(rows, list) else ():
+        if not isinstance(row, dict):
+            continue
+        labels = {key: safe_text(row.get(key), 128, secret=secret) for key in ("name", "state", "gpu_type")}
+        counts = {key: number(row.get(key), -1) for key in ("total", "allocated", "free")}
+        counts = {key: value if value >= 0 else None for key, value in counts.items()}
+        if any(labels.values()) or any(value is not None for value in counts.values()):
+            details.append({**labels, **counts})
+    return dict(result, node_details=details)
+
+
 def batch_capacity(capacity, leased=None):
     capacity = object_fields(capacity)
     result = {key: number(capacity.get(key)) for key in (
@@ -293,7 +320,7 @@ def batch_capacity(capacity, leased=None):
             except ValueError:
                 continue
         result["free_gpus"] = free
-    return dict(result, node_gpu_histogram=histogram, leased_gpus=leased,
+    return dict(result, **monitor_metadata(capacity), node_gpu_histogram=histogram, leased_gpus=leased,
                 external_busy_gpus=external_busy_gpus(result["total_gpus"], result["free_gpus"], leased),
                 physical_free_pods=integer(capacity.get("physical_free_pods")),
                 queue_head_blocked=bool(capacity["queue_head_blocked"]) if "queue_head_blocked" in capacity else None,
@@ -314,10 +341,15 @@ def host_fields(host, *, secret=None):
     }
     reachable = host.get("ok", host.get("reachable"))
     blocked = host.get("queue_head_blocked", fallback.get("queue_head_blocked"))
+    warning = host.get("warning")
+    if is_queue_hol_warning(warning):
+        warning = "Queue head-of-line blocked"
     return {
         **{key: safe_text(host.get(key), secret=secret)
-           for key in ("backend", "accelerator", "state", "warning", "error")},
+           for key in ("backend", "accelerator", "state", "error")},
+        "warning": safe_text(warning, secret=secret),
         **{key: number(host.get(key, fallback.get(key))) for key in CAPACITY_FIELDS},
+        **monitor_metadata(host, fallback=host.get("cluster_capacity", host.get("capacity")), secret=secret),
         "physical_free_pods": integer(host.get("physical_free_pods", fallback.get("physical_free_pods"))),
         "queue_head_blocked": blocked if type(blocked) is bool else None,
         "queue_head_pods": integer(host.get("queue_head_pods", fallback.get("queue_head_pods"))),

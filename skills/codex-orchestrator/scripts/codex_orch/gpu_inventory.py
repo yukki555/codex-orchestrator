@@ -91,14 +91,11 @@ def _diagnostic_reason(value):
     return None
 
 
-_QUEUE_HOL_WARNING = re.compile(r"^(?:Queue head-of-line blocked|Quota queue HoL-blocked\b[^|]*)$")
-
-
 def _diagnostic(value, fallback, *, secret=None):
     # Publish only fixed messages. SSH and adapter output can contain credentials and paths.
     if not view.safe_text(value, secret=secret):
         return None
-    if fallback == "GPU probe reported a warning" and isinstance(value, str) and _QUEUE_HOL_WARNING.fullmatch(value.strip()):
+    if fallback == "GPU probe reported a warning" and view.is_queue_hol_warning(value):
         return "Queue head-of-line blocked"
     reason = _diagnostic_reason(value) if fallback == "GPU probe failed" else None
     return view.safe_text(f"{fallback} ({reason})" if reason else fallback, secret=secret)
@@ -116,6 +113,7 @@ def _dispatch_records(directory):
     observations = defaultdict(list)
     tasks = defaultdict(list)
     active_paths = set()
+    active_hosts = set()
     ssh_leases = defaultdict(set)
     for path, entry in view.registry_entries(directory):
         summary = view.read_object(path / "summary.json")
@@ -131,6 +129,7 @@ def _dispatch_records(directory):
                 continue
             observations[host_id].append((row, updated, "live_dispatch"))
             if not terminal:
+                active_hosts.add(host_id)
                 ssh_leases[host_id].update(view.gpu_ids(row.get("leased_gpu_ids")))
         active = summary.get("active_tasks")
         for row in active if isinstance(active, list) and not terminal else ():
@@ -145,7 +144,7 @@ def _dispatch_records(directory):
         for path, lease in view.object_fields(entries).items():
             if path in active_paths:
                 ssh_leases[host_id].update(view.gpu_ids(view.object_fields(lease).get("gpu_ids")))
-    return observations, tasks, ssh_leases
+    return observations, tasks, ssh_leases, active_hosts
 
 
 def _host_inventory(host_id, config, records, tasks, ssh_leases, secret):
@@ -209,6 +208,8 @@ def _host_inventory(host_id, config, records, tasks, ssh_leases, secret):
                 physical_free_pods=capacity.get("physical_free_pods"),
                 queue_head_blocked=capacity.get("queue_head_blocked"),
                 queue_head_pods=capacity.get("queue_head_pods"),
+                quota_name=capacity.get("quota_name"), quota_id=capacity.get("quota_id"),
+                gpu_type=capacity.get("gpu_type"), node_details=capacity.get("node_details", []),
                 warning=_diagnostic(status.get("warning"), "GPU probe reported a warning", secret=secret),
                 error=_diagnostic(status.get("error"), "GPU probe failed", secret=secret),
                 error_reason=_diagnostic_reason(status.get("error")))
@@ -223,11 +224,11 @@ def build_inventory(plugin_data_dir, *, cluster_path=None, probe_in_flight=False
     directory = Path(plugin_data_dir)
     configs = configured_hosts(cluster_path)
     cache = _read_cache(directory)
-    observations, tasks, ssh_leases = _dispatch_records(directory)
+    observations, tasks, ssh_leases, active_hosts = _dispatch_records(directory)
     hosts = []
     pools = defaultdict(list)
     pool_tasks = defaultdict(list)
-    for host_id in sorted(configs.keys() | observations.keys()):
+    for host_id in sorted(configs.keys() | active_hosts):
         records = observations.get(host_id, [])
         if isinstance(cached := cache.get(host_id), dict):
             records = [*records, (cached, 0, "probe_cache")]
@@ -349,11 +350,16 @@ def _probe_hosts(targets, controller, workspace, leases, timeout_s, now, cache):
                           warning=_diagnostic(snapshot.warning, "GPU probe reported a warning"), error=error)
             if snapshot.ok:
                 result.update(probed_at=now, disk_free_gb=view.number(snapshot.disk_free_gb))
+                empty_metadata = view.monitor_metadata({})
+                for key in ("cluster_capacity", "capacity"):
+                    if isinstance(result.get(key), dict):
+                        result[key] = {field: value for field, value in result[key].items()
+                                       if field not in empty_metadata}
                 if host.backend == "batch_cli":
                     result.update(view.batch_capacity(snapshot.cluster_capacity), gpus=[], free_gpu_ids=[])
                 else:
                     free = compute_free_gpus(host, HostRuntime(gpus=snapshot.gpus), set(gpu_pgids), now)
-                    result.update(total_gpus=len(snapshot.gpus), free_gpus=len(free), free_gpu_ids=free,
+                    result.update(empty_metadata, total_gpus=len(snapshot.gpus), free_gpus=len(free), free_gpu_ids=free,
                                   gpus=view.gpu_details([gpu.to_dict() for gpu in snapshot.gpus[:32]]))
         except (OSError, ValueError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
             result.update(reachable=False, state="error", warning=None,

@@ -17,6 +17,8 @@ except ImportError:
         SERVICE, HandoffFixture, checkpoint, planner, subagent_bootstrap, telemetry, tool_call, tool_result,
     )
 
+from codex_orch.read_guard import RESEARCH_ROUTING
+
 
 class HookTests(HandoffFixture):
     def noise_plan(self, tokens=80000, *, remote=0, reads=0, subagent=None):
@@ -211,12 +213,9 @@ class HookTests(HandoffFixture):
                           "read_noise", "单步激增 +25,000 tokens", "1 次")
 
     def test_read_noise_l2_rearms_and_reports_effective_soft_budget(self):
-        for case, tokens, prefix, budget, counts in (
-            ("ignored L1", 40000, (), "115,200 tokens soft budget", ("16 次", "40,000 tokens", "rg/python3")),
-            ("research drift", 40000, (self.noise_plan(40000, reads=20, subagent="Research"),
-                                      self.noise_plan(40000, reads=11, subagent="RESEARCH")),
-             "180,500 tokens soft budget", ("47 次", "16 次", "40,000 tokens")),
-            ("bundled cap", 160000, (), "290K soft budget", ("16 次",)),
+        for case, tokens, budget, counts in (
+            ("ignored L1", 40000, "115,200 tokens soft budget", ("16 次", "40,000 tokens", "rg/python3")),
+            ("bundled cap", 160000, "290K soft budget", ("16 次",)),
         ):
             with self.subTest(case=case), mock.patch.object(
                 telemetry, "resolve_model_context_limit", wraps=telemetry.resolve_model_context_limit,
@@ -224,25 +223,59 @@ class HookTests(HandoffFixture):
                 self.save_state()
                 if case == "bundled cap":
                     limit.return_value = 1_000_000
-                if prefix:
-                    self.environ["CODEX_HANDOFF_SOFT_TOKENS"] = "180500"
-                    below_threshold = ((tokens, 15), (30719, 16))
-                else:
-                    self.environ.pop("CODEX_HANDOFF_SOFT_TOKENS", None)
-                    self.assert_nudge(self.hook_with_transcript(self.noise_plan(tokens, reads=8)), "read_noise", "8 次")
-                    self.assertEqual(self.state()["read_noise_l1_reads"], 8)
-                    below_threshold = ((tokens, 15),)
-                for previous_tokens, reads in below_threshold:
-                    self.assertEqual(self.hook_with_transcript(*prefix, self.noise_plan(previous_tokens, reads=reads)), {})
-                self.assert_nudge(self.hook_with_transcript(*prefix, self.noise_plan(tokens, reads=16)),
+                self.assert_nudge(self.hook_with_transcript(self.noise_plan(tokens, reads=8)), "read_noise", "8 次")
+                self.assertEqual(self.state()["read_noise_l1_reads"], 8)
+                self.assertEqual(self.hook_with_transcript(self.noise_plan(tokens, reads=15)), {})
+                self.assert_nudge(self.hook_with_transcript(self.noise_plan(tokens, reads=16)),
                                   "read_noise_l2", *counts, budget)
-                if prefix:
-                    self.assertEqual(self.state()["fired_nudges"], ["read_noise_l2"])
+                self.assertEqual(self.state()["fired_nudges"], ["read_noise", "read_noise_l2"])
                 self.assertEqual(self.hook(), {})
                 self.assertEqual(self.hook_with_transcript(checkpoint(2), planner(tokens)), {})
                 self.assertNotIn("read_noise_l1_reads", self.state())
                 self.assertEqual(self.state()["fired_nudges"], [])
                 self.assert_nudge(self.hook_with_transcript(checkpoint(2), self.noise_plan(tokens, reads=8)), "read_noise", "8 次")
+
+    def test_post_research_read_noise_fires_at_four_reads_regardless_of_token_floor(self):
+        research_call = tool_call("invoke_subagent", TypeName=json.dumps("Research"))
+        research = planner(24_000, calls=[research_call])
+        reads = [tool_call("read_file", Path=f"/workspace/item-{i % 8}", StartLine=1, EndLine=10)
+                 for i in range(16)]
+        for count in (1, 2, 3):
+            with self.subTest(reads_since_last_research=count):
+                self.assertEqual(self.hook_with_transcript(
+                    research, planner(80_000, index=2, calls=reads[:count]),
+                ), {})
+
+        four_reads = planner(25_000, index=2, calls=reads[:4])
+        self.write_transcript(research, four_reads)
+        read_count = self.read_telemetry().reads_since_last_research
+        self.assertEqual(read_count, 4)
+        with mock.patch.dict(self.environ, {"CODEX_NOISE_NUDGE": "off"}):
+            self.assertEqual(self.hook(), {})
+        self.assertEqual(self.hook(lastUserInput="skip noise nudge"), {})
+        self.assertEqual(self.state().get("fired_nudges", []), [])
+
+        result = self.hook()
+        self.assert_nudge(result, "post_research_read_noise", f"返回后主会话又直接读取了 {read_count} 次文件",
+                          "25,000 tokens", "1-2 个关键 path:line", "rg", "ag-peek")
+        message = self.message(result)["systemMessage"]
+        self.assertNotIn("invoke_subagent", message)
+        self.assertNotIn(RESEARCH_ROUTING, message)
+        self.assertEqual(self.state()["fired_nudges"], ["post_research_read_noise"])
+        self.assertEqual(self.hook(), {})
+
+        more_reads = planner(80_000, index=3, calls=reads[4:])
+        self.assertEqual(self.hook_with_transcript(research, four_reads, more_reads), {})
+        self.assertEqual(self.state()["fired_nudges"], ["post_research_read_noise"])
+
+        after_checkpoint = (research, four_reads, more_reads, checkpoint(4))
+        self.assertEqual(self.hook_with_transcript(*after_checkpoint, planner(25_000, index=5, calls=reads[:4])), {})
+        self.assertEqual(self.state()["fired_nudges"], [])
+        self.assert_nudge(self.hook_with_transcript(
+            *after_checkpoint, planner(24_000, index=5, calls=[research_call]),
+            planner(25_000, index=6, calls=reads[:4]),
+        ), "post_research_read_noise", "返回后主会话又直接读取了 4 次文件")
+        self.assertEqual(self.state()["fired_nudges"], ["post_research_read_noise"])
 
     def test_vertical_then_remote_then_read_each_inject_once(self):
         self.assert_band(self.hook_with_transcript(self.noise_plan(120000, remote=4, reads=12)), "soft")
@@ -445,6 +478,66 @@ class HookTests(HandoffFixture):
         self.assertEqual((state["hop_index"], state["chain_handoff_mode"]), (2, "auto"))
         for key in ("fired_nudges", "last_seen_user_hash", "stop_nudged_epoch"):
             self.assertNotIn(key, state)
+
+    def test_child_read_notice_thresholds_fire_once_across_checkpoints(self):
+        self.environ.update(ANTIGRAVITY_LS_ADDRESS="http://127.0.0.1:1", CODEX_HANDOFF_HOOK_METADATA="true")
+        cases = (
+            ("three duplicates", 4, 1, 1, 3, 240, False),
+            ("four duplicates", 5, 1, 1, 4, 300, True),
+            ("twelve small distinct reads", 12, 12, 1, 0, 720, False),
+            ("eleven substantial distinct reads", 11, 11, 100, 0, 66_000, False),
+            ("twelve substantial distinct reads", 12, 12, 92, 0, 66_240, True),
+        )
+        with mock.patch("codex_orch.context_hook._resolve_is_root") as lookup:
+            for case, count, distinct, span, duplicates, estimated_bytes, fires in cases:
+                with self.subTest(case=case):
+                    self.save_state()
+                    bootstrap = (subagent_bootstrap(),) if distinct == 1 else ()
+                    fields = {} if bootstrap else {"metadata": {"isSubagent": True}}
+                    calls = [tool_call("read_file", Path=f"/workspace/item-{index % distinct}", EndLine=span)
+                             for index in range(count)]
+                    self.write_transcript(*bootstrap, planner(80000, calls=calls))
+                    stats = telemetry.read_transcript_telemetry(self.transcript)
+                    self.assertEqual((stats.read_file_count, stats.read_file_duplicate_count, stats.read_file_est_bytes),
+                                     (count, duplicates, estimated_bytes))
+
+                    result = self.hook(**fields)
+                    self.assertIs(self.state()["is_root"], False)
+                    if not fires:
+                        self.assertEqual(result, {})
+                        self.assertNotIn("child_read_notice_fired", self.state())
+                        continue
+                    message = self.message(result, hook_metadata=True)
+                    tag, guidance = message["systemMessage"].split("] ", 1)
+                    self.assertEqual(tag + "]", "[codex-context-handoff:child_read_noise]")
+                    self.assertEqual(message["metadata"], {
+                        "source": "codex-context-handoff", "nudge": "child_read_noise", "user_markdown": guidance,
+                    })
+                    for fragment in ("file and line references", "ag-peek outline", "ag-peek symbol", "scoped rg -n"):
+                        self.assertIn(fragment, guidance)
+                    for fragment in ("handoff", "invoke_subagent", "research"):
+                        self.assertNotIn(fragment, guidance)
+                    self.assertIs(self.state()["child_read_notice_fired"], True)
+                    self.assertEqual(self.state()["conversation_id"], self.cid)
+                    self.assertEqual(self.hook(**fields), {})
+                    self.write_transcript(*bootstrap, planner(80000, calls=calls),
+                                          checkpoint(2), planner(80000, index=3, calls=calls))
+                    self.assertEqual(self.hook(**fields), {})
+                    self.assertIs(self.state()["child_read_notice_fired"], True)
+        lookup.assert_not_called()
+
+    def test_child_read_notice_respects_event_and_noise_suppression(self):
+        self.environ["CODEX_HANDOFF_MODE"] = "auto"
+        calls = [tool_call("read_file", Path="/workspace/repeated", EndLine=1)] * 5
+        self.write_transcript(subagent_bootstrap(), planner(170000, calls=calls))
+        for case, event, overrides, fields in (
+            ("stop", "Stop", {}, {}),
+            ("disabled", "PreInvocation", {"CODEX_NOISE_NUDGE": "off"}, {}),
+            ("suppressed", "PreInvocation", {}, {"lastUserInput": "skip noise nudge"}),
+        ):
+            with self.subTest(case=case), mock.patch.dict(self.environ, overrides):
+                self.assert_suppressed("child_read_notice_fired", "stop_nudged_epoch", event=event, **fields)
+        self.assert_nudge(self.hook(), "child_read_noise", "Stop paging through files")
 
     def test_payload_classifies_children_offline_and_preserves_root_notices(self):
         self.environ.pop("ANTIGRAVITY_CSRF_TOKEN")

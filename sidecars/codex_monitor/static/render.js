@@ -45,6 +45,7 @@ window.CodexMonitorRender = (() => {
     const paths = {
       terminal: "M4 4.75h12a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-8.5a1 1 0 0 1 1-1z M6.25 8l2 2-2 2 M10.5 12h3.25",
       sidebar: "M3.5 5.5A1.5 1.5 0 0 1 5 4h10a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 15 16H5a1.5 1.5 0 0 1-1.5-1.5z M8 4v12",
+      detail: "M3.5 5.5A1.5 1.5 0 0 1 5 4h10a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 15 16H5a1.5 1.5 0 0 1-1.5-1.5z M12 4v12",
       refresh: "M15.5 7a6 6 0 1 0 .5 4 M15.5 3.5V7H12",
       search: "M13.25 8.75a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0z M12 12l3.75 3.75",
     };
@@ -241,17 +242,10 @@ window.CodexMonitorRender = (() => {
     return (text ?? "").split(/\r?\n/, 1)[0];
   }
 
-  function cleanPreview(text) {
-    const source = (text ?? "").trimStart();
-    const line = firstLine(source);
-    const display = startsDisplayMath(line) ? readDisplayMath(source.split(/\r?\n/), 0) : null;
-    return inline(el("span"), display ? firstLine(display.source.trimStart()) : line, 0, true).textContent;
-  }
-
   function commandPreview(event, active) {
     const row = el("span", "cmd-row");
-    row.append(dot({ tone: active ? "live" : event.exit_code === 0 ? "good" : "warm", pulsing: active }),
-      el("span", "prompt", "$"), el("code", "cmd-summary", firstLine(stripShellWrapper(event.command ?? ""))));
+    if (active) row.append(dot({ tone: "live", pulsing: true }));
+    row.append(el("span", "prompt", "$"), el("code", "cmd-summary", firstLine(stripShellWrapper(event.command ?? ""))));
     if (!active) {
       row.append(pill("退出码 " + (event.exit_code ?? "—"), event.exit_code === 0 ? "good" : "warm"),
         el("span", "size", formatBytes(event.output_bytes ?? 0)));
@@ -430,6 +424,7 @@ window.CodexMonitorRender = (() => {
     const copy = copyButton(event.command ?? "");
     copy.setAttribute("aria-label", "复制命令");
     const shell = el("div", "event-command-shell");
+    shell.dataset.tone = event.exit_code === 0 ? "good" : "warm";
     shell.append(disclosure("event-row event-command", commandPreview(event, false), body), copy);
     return shell;
   }
@@ -488,11 +483,12 @@ window.CodexMonitorRender = (() => {
     switch (event.kind) {
       case "command_completed": return renderCommand(event, options);
       case "reasoning": {
-        const preview = cleanPreview(event.text);
-        const body = el("div", "event-body reasoning-body");
+        const node = el("div", "event-row event-reasoning");
+        const body = el("div", "reasoning-body");
         body.append(renderMarkdown(event.text));
         if (event.truncated) body.append(pill("已截断", "warm"));
-        return disclosure("event-row event-reasoning", el("span", "truncate", "思考摘要 · " + preview), body);
+        node.append(body);
+        return node;
       }
       case "file_change_started":
       case "file_change_completed": {
@@ -1556,7 +1552,7 @@ window.CodexMonitorRender = (() => {
   }
 
   function hasFreeGpu(host) {
-    return host.reachable === true && (host.free_gpus > 0 || host.free_pods > 0);
+    return host.reachable === true && host.accelerator !== "cpu" && (host.free_gpus > 0 || host.free_pods > 0);
   }
 
   function schedulableCapacity(host) {
@@ -1577,7 +1573,7 @@ window.CodexMonitorRender = (() => {
     return ratio;
   }
 
-  function gpuSubtitle(host) {
+  function gpuMetric(host) {
     const { reachable, source, monitor_probe, endpoint_configured, backend, free_gpus, free_pods, pod_gpu,
       leased_gpus, active_managed_jobs, external_busy_gpus } = host;
     if (reachable === false) return hasActiveGpu(host) ? `不可达 · 已租 ${leased_gpus ?? 0}` : "不可达";
@@ -1585,6 +1581,7 @@ window.CodexMonitorRender = (() => {
       if (!endpoint_configured) return "缺少工作区绑定";
       return monitor_probe === "off" ? "已禁用探活" : "未探测";
     }
+    if (host.accelerator === "cpu") return "CPU 配额 · 无 GPU/PPU";
     if (free_gpus === 0 && !hasActiveGpu(host)) return "已满载";
     const parts = [];
     if (backend === "batch_cli") {
@@ -1611,9 +1608,11 @@ window.CodexMonitorRender = (() => {
   function updateGpuHost(row, host, onProbeHost) {
     const { summary, telemetry, detail, probe } = row;
     const batch = host.backend === "batch_cli";
-    const name = el("strong", "gpu-host-name", host.host_id);
+    const displayName = host.quota_name || host.host_id;
+    const name = el("strong", "gpu-host-name", displayName);
     name.title = host.host_id;
-    let chip = host.hardware_label || (batch ? "DLC" : host.accelerator === "ppu" ? "PPU" : "GPU");
+    let chip = host.gpu_type || host.hardware_label || (batch ? "DLC" : host.accelerator === "ppu" ? "PPU" : "GPU");
+    if (host.accelerator === "ppu" && !/\bppu\b/i.test(chip)) chip = "PPU·" + chip;
     if (batch && chip !== "DLC") chip += "·DLC";
     let tone = "muted";
     if (host.reachable === false || host.error) tone = "bad";
@@ -1625,11 +1624,12 @@ window.CodexMonitorRender = (() => {
     chevron.setAttribute("aria-hidden", "true");
     top.append(dot({ tone }), name, el("span", "gpu-chip", chip), gpuRatio(host), chevron);
     const bottom = el("span", "gpu-host-bottom");
-    bottom.append(capacityBar(host), el("span", "gpu-sub", gpuSubtitle(host)));
+    bottom.append(capacityBar(host), el("span", "gpu-sub", gpuMetric(host)));
     summary.replaceChildren(top, bottom);
 
     const source = host.source === "live_dispatch" ? "实时调度" : host.source === "probe_cache" ? "探测缓存" : "未探测";
     const meta = [host.host_id, batch ? "DLC 集群" : "SSH 主机", source, formatAge(host.probed_at)];
+    if (host.quota_id && host.quota_id !== displayName && host.quota_id !== host.host_id) meta.push(host.quota_id);
     if (host.disk_free_gb != null) meta.push(`磁盘 ${Math.round(host.disk_free_gb)} GB`);
     const chips = el("div", "gpu-chip-grid");
     if (batch) {
@@ -1658,6 +1658,23 @@ window.CodexMonitorRender = (() => {
       const alert = el("div", "dispatch-alert", alertText);
       alert.dataset.tone = host.error ? "bad" : "warm";
       telemetry.append(alert);
+    }
+    if (Array.isArray(host.node_details) && host.node_details.length > 0) {
+      if (!row.nodeList) {
+        row.nodeList = el("details", "gpu-node-list");
+        row.nodeList.append(el("summary", "", "节点详情"), el("div"));
+        detail.insertBefore(row.nodeList, probe.parentNode === detail ? probe : null);
+      }
+      row.nodeList.children[1].replaceChildren(...host.node_details.map((node) => {
+        const parts = [node.name, node.state, node.gpu_type];
+        if (node.total != null) parts.push(`总计 ${node.total}`);
+        if (node.allocated != null) parts.push(`已分配 ${node.allocated}`);
+        if (node.free != null) parts.push(`空闲 ${node.free}`);
+        return el("div", "gpu-node-line", parts.filter(Boolean).join(" · "));
+      }));
+    } else if (row.nodeList) {
+      row.nodeList.remove();
+      row.nodeList = null;
     }
     row.onProbeHost = onProbeHost;
     if (host.monitor_probe === "off") probe.remove();
@@ -1705,10 +1722,11 @@ window.CodexMonitorRender = (() => {
     const hosts = payload.hosts ?? [];
     const primary = [];
     const folded = [];
-    const counts = { unreachable: 0, full: 0, unknown: 0, unprobed: 0 };
+    const counts = { unreachable: 0, full: 0, unknown: 0, unprobed: 0, cpu: 0 };
     const foldedState = (host) => host.reachable === false ? "unreachable"
-      : host.reachable === true ? (host.free_gpus != null || host.free_pods != null ? "full" : "unknown") : "unprobed";
-    const foldedOrder = { unreachable: 0, full: 1, unknown: 2, unprobed: 3 };
+      : host.reachable !== true ? "unprobed" : host.accelerator === "cpu" ? "cpu"
+      : host.free_gpus != null || host.free_pods != null ? "full" : "unknown";
+    const foldedOrder = { unreachable: 0, full: 1, unknown: 2, unprobed: 3, cpu: 4 };
     const byId = (a, b) => a.host_id.localeCompare(b.host_id);
     const ids = new Set();
     for (const host of hosts) {
@@ -1739,6 +1757,7 @@ window.CodexMonitorRender = (() => {
       if (counts.unknown) parts.push(`${counts.unknown} 无配额`);
       if (counts.unreachable) parts.push(`${counts.unreachable} 不可达`);
       if (counts.unprobed) parts.push(`${counts.unprobed} 未探测`);
+      if (counts.cpu) parts.push(`${counts.cpu} CPU 配额`);
       const label = document.createTextNode(parts.join(" · "));
       panel.summary.replaceChildren(...(counts.unreachable ? [dot({ tone: "bad" }), label] : [label]));
       positionRows(panel.list, folded.map(nodeFor));

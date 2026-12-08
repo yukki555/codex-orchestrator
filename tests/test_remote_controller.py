@@ -25,7 +25,7 @@ except ImportError:
     from _remote_support import SHIM, use_real_fsync, use_real_process_start
     from test_remote_transport import SimulatedDispatchTestBase
 
-from codex_orch import gpu_inventory
+from codex_orch import dispatch_view, gpu_inventory
 from codex_orch.remote import controller as controller_module
 from codex_orch.remote.controller import resolve_cluster_path
 from codex_orch.remote.gpu_probe import probe_host
@@ -205,22 +205,26 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
             "hosts": {host: capacity for host in hosts},
         }))
         registry = {}
-        for name, alive, observations in (
-            ("active", True, {
+        for name, alive, terminal, observations in (
+            ("active", True, False, {
                 "batch": dict(capacity, total_gpus=640, probed_at=100, last_attempt_at=100),
                 "down": dict(capacity, total_gpus=1, probed_at=100, last_attempt_at=220,
                              reachable=False, state="unreachable", error="password=private"),
             }),
-            ("stale", False, {
+            ("stale", False, False, {
                 "batch": dict(capacity, total_gpus=1, probed_at=250, last_attempt_at=250),
                 "stale-extra": capacity,
+            }),
+            ("archived", False, True, {
+                "retired-host": dict(capacity, total_gpus=8, probed_at=260, last_attempt_at=260,
+                                     reachable=False, state="unreachable"),
             }),
         ):
             run = self.root / name
             run.mkdir()
-            registry[name] = {"run_dir": str(run)}
+            registry[name] = {"run_dir": str(run), "terminal": terminal}
             (run / "summary.json").write_text(json.dumps({
-                "controller_alive": alive, "host_gpu_summary": observations,
+                "controller_alive": alive, "terminal": terminal, "host_gpu_summary": observations,
                 "active_tasks": [
                     {"id": host, "state": state, "host": host, "nodes": 2, "gpus": 16, "external_job_id": job}
                     for host, job, state in (("batch", "one", "running"), ("alias", "one", "submitting"),
@@ -278,6 +282,81 @@ class ControllerDispatchTests(SimulatedDispatchTestBase):
                           cached["reachable"]), (100, 160, 1, False))
         self.assertEqual(cached["error"], "[REDACTED]")
         self.assertEqual(cache_path.stat().st_mode & 0o777, 0o600)
+
+    def test_monitor_metadata_projects_flat_and_nested_capacity_independently(self):
+        secret = "sidecar-canary"
+        capacity = {
+            "quota_name": "nested", "quota_id": f"quota {secret}", "gpu_type": "nested GPU",
+            "queue_head_job_id": "queue-head-canary", "queue_head_blocked": True,
+            "free_pods": 1, "physical_free_pods": 2, "queue_head_pods": 3,
+            "node_details": [None, "invalid", {"free": -1, "total": float("inf"), "allocated": True},
+                             {"private": "discarded"}, {"name": "", "state": None},
+                             {"name": f"node {secret}", "state": "password=hidden", "gpu_type": "x" * 150,
+                              "total": 0, "allocated": 0, "free": 0, "private": "hidden"}],
+        }
+        flat = {"backend": "batch_cli", "quota_name": f"top {secret}", "quota_id": "", "gpu_type": "top GPU",
+                "node_details": [], "cluster_capacity": capacity}
+        projected = dispatch_view.host_fields(flat, secret=secret)
+        self.assertEqual((projected["quota_name"], projected["quota_id"], projected["gpu_type"]),
+                         ("top [REDACTED]", "quota [REDACTED]", "top GPU"))
+        self.assertEqual(projected["node_details"], [{
+            "name": "node [REDACTED]", "state": "[REDACTED]", "gpu_type": "x" * 128,
+            "total": 0, "free": 0, "allocated": 0,
+        }])
+        self.assertEqual((projected["free_pods"], projected["physical_free_pods"], projected["queue_head_pods"],
+                          projected["queue_head_blocked"]), (1, 2, 3, True))
+        self.assertNotIn("queue_head_job_id", projected)
+        self.assertNotIn(capacity["queue_head_job_id"], json.dumps(projected))
+        batch = dispatch_view.batch_capacity(capacity)
+        self.assertEqual(batch["queue_head_job_id"], capacity["queue_head_job_id"])
+        self.assertEqual((batch["quota_name"], batch["gpu_type"], len(batch["node_details"])), ("nested", "nested GPU", 1))
+        nested = dispatch_view.host_fields({"capacity": capacity, "node_details": [{"free": 2}]}, secret=secret)
+        self.assertEqual((nested["quota_name"], nested["gpu_type"], nested["node_details"][0]["free"]),
+                         ("nested", "nested GPU", 2))
+        scalars = dispatch_view.host_fields({"quota_name": "flat", "gpu_type": "a" * 150})
+        self.assertEqual((scalars["quota_name"], scalars["gpu_type"], scalars["node_details"]), ("flat", "a" * 128, []))
+        empty = {"quota_name": None, "quota_id": None, "gpu_type": None, "node_details": []}
+        for legacy in (dispatch_view.host_fields({}), dispatch_view.batch_capacity({})):
+            self.assertEqual({key: legacy[key] for key in empty}, empty)
+        bounded = dispatch_view.host_fields({"node_details": [{"name": str(i)} for i in range(140)]})
+        self.assertEqual([node["name"] for node in bounded["node_details"]], [str(i) for i in range(128)])
+
+    def test_inventory_reprobe_preserves_metadata_on_failure_and_clears_it_on_success(self):
+        batch = HostConfig("batch", "", "/work", backend="batch_cli")
+        ssh = HostConfig("ssh", "ssh", "/work")
+        metadata = {"quota_name": "batch quota", "quota_id": "quota-id", "gpu_type": "PPU",
+                    "node_details": [{"name": "node", "free": 0}]}
+        capacity = dict(metadata, free_pods=4, physical_free_pods=6, queue_head_blocked=True, queue_head_pods=8)
+        snapshots = {
+            "batch": iter((HostProbeSnapshot("batch", True, cluster_capacity=capacity),
+                           HostProbeSnapshot("batch", False, cluster_capacity={"quota_name": "failed probe"}),
+                           HostProbeSnapshot("batch", True, cluster_capacity={"free_pods": 2}))),
+            "ssh": iter((HostProbeSnapshot("ssh", False), HostProbeSnapshot("ssh", True))),
+        }
+        def backend(_run, host, **_kwargs):
+            return SimpleNamespace(probe=lambda *args, **kwargs: next(snapshots[host.id]))
+
+        controller = SimpleNamespace(_backend=backend)
+        cache = {"ssh": {**metadata, "cluster_capacity": metadata}}
+        gpu_inventory._probe_hosts([batch], controller, self.root, {}, 10, 100, cache)
+        fields = tuple(metadata)
+        first = {key: cache["batch"][key] for key in fields}
+        self.assertEqual(first, dispatch_view.monitor_metadata(metadata))
+        gpu_inventory._probe_hosts([batch, ssh], controller, self.root, {}, 10, 200, cache)
+        self.assertEqual({key: cache["batch"][key] for key in fields}, first)
+        self.assertEqual({key: cache["ssh"][key] for key in fields}, metadata)
+        self.assertEqual((cache["batch"]["reachable"], cache["batch"]["probed_at"], cache["batch"]["last_attempt_at"]),
+                         (False, 100, 200))
+        self.assertEqual((cache["batch"]["free_pods"], cache["batch"]["physical_free_pods"],
+                          cache["batch"]["queue_head_pods"], cache["batch"]["queue_head_blocked"]), (4, 6, 8, True))
+        cache["batch"]["cluster_capacity"] = dict(metadata)
+        gpu_inventory._probe_hosts([batch, ssh], controller, self.root, {}, 10, 300, cache)
+        self.assertEqual((cache["batch"]["reachable"], cache["batch"]["probed_at"], cache["batch"]["free_pods"]),
+                         (True, 300, 2))
+        for record in cache.values():
+            projected = dispatch_view.host_fields(record)
+            self.assertEqual({key: projected[key] for key in fields},
+                             {"quota_name": None, "quota_id": None, "gpu_type": None, "node_details": []})
 
     def test_overview_probes_inventory_in_parallel_and_merges_leases(self):
         workspace = self.root / "project"

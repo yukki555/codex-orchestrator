@@ -291,7 +291,10 @@ class AntigravityPluginTests(TempDirTestCase):
         packet = root / "handoff" / "handoff-hop-01.md"
         packet.parent.mkdir()
         packet.write_bytes(large.read_bytes())
-        transcript = self._child_transcript()
+        brain_artifact = root / "app" / "brain" / "artifact.txt"
+        brain_artifact.parent.mkdir(parents=True)
+        brain_artifact.write_bytes(large.read_bytes())
+        child_transcript = {"transcriptPath": str(self._child_transcript())}
 
         def payload(path=large, *, args=None, **fields):
             return {"toolCall": {"name": "read_file", "args": {"Path": str(path), **(args or {})}}, **fields}
@@ -306,8 +309,12 @@ class AntigravityPluginTests(TempDirTestCase):
             ("zero byte offset", payload(args={"ByteOffset": 0}), {}, "deny"),
             ("PDF", payload(pdf), {}, "allow"),
             ("handoff packet", payload(packet), {}, "allow"),
-            ("child marker", payload(metadata={"parentSessionId": "parent"}), {}, "allow"),
-            ("child transcript", payload(transcriptPath=str(transcript)), {}, "allow"),
+            ("child marker", payload(metadata={"parentSessionId": "parent"}), {}, "deny"),
+            ("child transcript", payload(**child_transcript), {}, "deny"),
+            ("child bounded", payload(args={"StartLine": 2, "EndLine": 451}, **child_transcript), {}, "allow"),
+            ("child brain artifact", payload(brain_artifact, **child_transcript),
+             {"ANTIGRAVITY_APP_DATA_DIR": str(root / "app")}, "allow"),
+            ("child opt-out", payload(lastUserInput="请全文读取", **child_transcript), {}, "allow"),
             ("opt-out", payload(lastUserInput="请全文读取"), {}, "allow"),
             ("off", payload(), {"CODEX_READ_GUARD": "OfF"}, "allow"),
             ("size override", payload(), {"CODEX_READ_GUARD_MAX_BYTES": "22000"}, "allow"),
@@ -325,14 +332,24 @@ class AntigravityPluginTests(TempDirTestCase):
         ]
         for name, row, overrides, decision in cases:
             with self.subTest(case=name):
-                output = evaluate_read_guard(row, environ=overrides)
+                with mock.patch.object(read_guard, "is_child_payload", wraps=read_guard.is_child_payload) as classify:
+                    output = evaluate_read_guard(row, environ=overrides)
                 if decision == "allow":
                     self.assertEqual(output, {"decision": "allow"})
+                    classify.assert_not_called()
                 else:
                     self.assertEqual(output["decision"], "deny")
+                    classify.assert_called_once_with(row)
+                    reason = output["reason"]
                     for fragment in ("large.txt", "21.5 KB", "11,000 行", "StartLine/EndLine", "<= 450",
-                                     "rg", "python3", 'TypeName="research"', "CODEX_READ_GUARD=off", "全文读取"):
-                        self.assertIn(fragment, output["reason"])
+                                     "rg", "python3", "CODEX_READ_GUARD=off", "全文读取"):
+                        self.assertIn(fragment, reason)
+                    if name in ("child marker", "child transcript"):
+                        self.assertIn("ag-peek outline/symbol", reason)
+                        self.assertNotIn("invoke_subagent", reason)
+                        self.assertNotIn(read_guard.RESEARCH_ROUTING, reason)
+                    else:
+                        self.assertIn('TypeName="research"', reason)
 
     def test_communication_charter_consistency(self):
         charter = REFERENCES / "user-brief-template.md"
@@ -788,14 +805,16 @@ class AntigravityPluginTests(TempDirTestCase):
     def test_read_guard_distinguishes_offset_slice_overflow_from_scan_budget(self):
         path = self.temp / "offset.txt"
         path.write_bytes(b"x" * (2 * 1024 * 1024 + 1) + b"\nshort\n")
-        for line, advice in (
-            (1, "所选片段超过 32,768 字节。请缩小行范围至 32,768 字节以内，或用 rg"),
-            (2, "无法确认所选片段不超过 32,768 字节。请直接用 rg"),
+        for line, guidance in (
+            (1, "所选片段超过 32,768 字节。请缩小行范围至 32,768 字节以内，或"),
+            (2, "无法确认所选片段不超过 32,768 字节。请直接"),
         ):
-            with self.subTest(line=line):
-                result = evaluate_read_guard({"toolCall": {"name": "read_file", "args": {
-                    "Path": str(path), "ByteOffset": 1, "StartLine": line, "EndLine": line,
-                }}}, environ={})
-                self.assertEqual(result["decision"], "deny")
-                self.assertIn(advice, result["reason"])
-                self.assertNotIn("StartLine/EndLine", result["reason"])
+            for child in (False, True):
+                with self.subTest(line=line, child=child):
+                    result = evaluate_read_guard({"isSubagent": child, "toolCall": {"name": "read_file", "args": {
+                        "Path": str(path), "ByteOffset": 1, "StartLine": line, "EndLine": line,
+                    }}}, environ={})
+                    self.assertEqual(result["decision"], "deny")
+                    extraction = "用 ag-peek outline/symbol、rg" if child else "用 rg"
+                    self.assertIn(guidance + extraction, result["reason"])
+                    self.assertNotIn("StartLine/EndLine", result["reason"])

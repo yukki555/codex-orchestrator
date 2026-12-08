@@ -215,6 +215,13 @@ def _noise_notice(
             f"已使用 {assessment.active_tokens:,} tokens。{spike}"
             f"若现有证据已足够回答，请直接作答；否则{advice}，优先一步提取（如 rg -n -A 20）或委派研究。{RESEARCH_ROUTING}"
         )
+    elif nudge == "post_research_read_noise":
+        status = (
+            f"本次会话已委派过 research，返回后主会话又直接读取了 {telemetry.reads_since_last_research} 次文件"
+            f"（累计 {telemetry.read_file_count} 次，已使用 {assessment.active_tokens:,} tokens）。"
+            "请停止复读子代理已覆盖的文件，仅抽检 1-2 个关键 path:line 锚点后直接汇总作答；"
+            "若需补充少量事实，请改用定向 rg 或 ag-peek 一步提取。"
+        )
     else:
         soft = assessment.soft_threshold
         soft_label = f"{soft // 1000}K" if soft % 1000 == 0 else f"{soft:,} tokens"
@@ -318,11 +325,15 @@ def _pre_invocation(
     ):
         nudge = "read_noise"
         state["read_noise_l1_reads"] = telemetry.read_file_count
-    elif substantial_reads and "read_noise_l2" not in fired_nudges and (
-        ("read_noise" in fired_nudges and not has_research
-         and telemetry.read_file_count >= int(state.get("read_noise_l1_reads") or 0) + rearm_delta)
-        or (has_research and telemetry.reads_since_last_research >= read_threshold + rearm_delta
-            and assessment.active_tokens >= read_min_tokens)
+    elif (
+        has_research and "post_research_read_noise" not in fired_nudges
+        and telemetry.reads_since_last_research >= 4
+    ):
+        nudge = "post_research_read_noise"
+    elif (
+        substantial_reads and "read_noise_l2" not in fired_nudges and not has_research
+        and "read_noise" in fired_nudges
+        and telemetry.read_file_count >= int(state.get("read_noise_l1_reads") or 0) + rearm_delta
     ):
         nudge = "read_noise_l2"
     else:
@@ -376,8 +387,6 @@ def evaluate_context_hook(
 
         telemetry = read_conversation_telemetry(transcript_path, cid, environ=environ)
         offline_child = telemetry.is_subagent or _payload_marks_child(payload, cid)
-        assessment = evaluate_context_band(telemetry, cfg, model_hint=model_name) if telemetry.exists else None
-        user_hash = hash_user_input(last_user)
         is_slash_cmd = last_user.lstrip().lower().startswith(("/compact", "/handoff"))
         suppress_handoff = skip_handoff or is_slash_cmd
         suppress_noise = bool(last_user and SKIP_NOISE_NUDGE_RE.search(last_user)) or is_slash_cmd
@@ -397,13 +406,33 @@ def evaluate_context_hook(
                             state.pop(key, None)
                     state.update(lookup)
             if state.get("is_root") is False:
-                return {}
+                if event != "PreInvocation" or not noise_enabled or suppress_noise:
+                    return {}
+                if state.get("child_read_notice_fired") is True:
+                    return {}
+                if not telemetry.exists or not (
+                    telemetry.read_file_duplicate_count >= 4
+                    or (telemetry.read_file_count >= 12 and telemetry.read_file_est_bytes >= 65_536)
+                ):
+                    return {}
+                state["child_read_notice_fired"] = True
+                state.setdefault("conversation_id", cid)
+                message = (
+                    "Stop paging through files. If the requested claims are supported, return the findings "
+                    "with file and line references now. For a remaining evidence gap, use ag-peek outline, "
+                    "ag-peek symbol, or scoped rg -n and read only the matching range."
+                )
+                return _inject(
+                    f"[codex-context-handoff:child_read_noise] {message}",
+                    hook_metadata=cfg["hook_metadata"], nudge="child_read_noise", user_markdown=message,
+                )
+            assessment = evaluate_context_band(telemetry, cfg, model_hint=model_name) if telemetry.exists else None
             state.setdefault("conversation_id", cid)
             effective_mode = _effective_mode(cfg, state)
             can_handoff = int(state.get("hop_index") or 1) < int(cfg["max_hops"])
             if event == "PreInvocation":
                 return _pre_invocation(
-                    state, user_hash, telemetry, assessment, effective_mode,
+                    state, hash_user_input(last_user), telemetry, assessment, effective_mode,
                     can_handoff=can_handoff, noise_cfg=noise_cfg,
                     hook_metadata=cfg["hook_metadata"], suppress_handoff=suppress_handoff,
                     suppress_noise=suppress_noise,
