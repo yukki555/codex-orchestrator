@@ -1,6 +1,9 @@
 "use strict";
 
 window.CodexMonitorRender = (() => {
+  const OUTPUT_FOLD_HEAD = 6;
+  const OUTPUT_FOLD_TAIL = 6;
+  const OUTPUT_FOLD_MIN_HIDDEN = 3;
   const svgNS = "http://www.w3.org/2000/svg";
   const phases = {
     preparing: "准备中", tdd_red: "TDD 红测", running: "运行中",
@@ -197,7 +200,7 @@ window.CodexMonitorRender = (() => {
 
   let copyAnnouncementId = 0;
 
-  function copyButton(text, label = "复制") {
+  function copyButton(textOrGetter, label = "复制") {
     const button = el("button", "copy", label);
     button.type = "button";
     let timer;
@@ -207,7 +210,7 @@ window.CodexMonitorRender = (() => {
       event.preventDefault();
       const current = ++reqId;
       const announcementId = ++copyAnnouncementId;
-      const ok = await copyText(text);
+      const ok = await copyText(typeof textOrGetter === "function" ? textOrGetter() : textOrGetter);
       if (current !== reqId) return;
       const result = ok ? "已复制" : "复制失败";
       button.textContent = result;
@@ -283,19 +286,148 @@ window.CodexMonitorRender = (() => {
     return block;
   }
 
-  function renderCommand(event) {
-    const body = el("div", "event-body");
+  function commandCodeBlock(event) {
     const command = event.command ?? "";
-    body.append(codeBlock(shellWrapper.exec(command)?.[1] ?? "shell", command, {
+    return codeBlock(shellWrapper.exec(command)?.[1] ?? "shell", command, {
       blockClass: "command-code-block", preClass: "command-code",
       truncated: event.command_truncated, renderTokens: renderShellTokens,
-    }));
-    if (event.output_preview || event.output_truncated) {
-      body.append(codeBlock("输出预览", event.output_preview ?? "", {
-        blockClass: "command-output-block", preClass: "command-output", truncated: event.output_truncated,
-      }));
+    });
+  }
+
+  function renderActiveCommand(event) {
+    const preview = commandPreview(event, true);
+    const clock = el("span", "active-cmd-clock clock");
+    preview.append(clock);
+    return { node: disclosure("active-cmd", preview, commandCodeBlock(event)), clock };
+  }
+
+  function splitOutputLines(text) {
+    return text.replace(/\r?\n$/, "").split("\n");
+  }
+
+  function sliceStartCodePoints(str, n) {
+    return Array.from(str).slice(0, n).join("");
+  }
+
+  function sliceEndCodePoints(str, n) {
+    return Array.from(str).slice(-n).join("");
+  }
+
+  function renderCommandOutput(event, { loadCommandOutput } = {}) {
+    const preview = event.output_preview ?? "";
+    const previewLines = splitOutputLines(preview);
+    const truncated = event.output_truncated === true;
+    const canLoad = truncated && typeof loadCommandOutput === "function" &&
+      Number.isInteger(event.start_offset) && Number.isInteger(event.end_offset);
+    const wireFold = truncated && (canLoad || Boolean(event.output_tail));
+    const minLines = OUTPUT_FOLD_HEAD + OUTPUT_FOLD_TAIL + OUTPUT_FOLD_MIN_HIDDEN;
+    if (!wireFold && previewLines.length < minLines) {
+      return codeBlock("输出预览", preview, {
+        blockClass: "command-output-block", preClass: "command-output", truncated,
+      });
     }
-    const copy = copyButton(command);
+
+    const block = el("div", "code-block command-output-block");
+    const heading = el("div", "event-heading");
+    const viewport = el("div", "output-viewport");
+    const fold = el("div", "diff-fold output-fold");
+    const toggle = el("button", "diff-fold-toggle output-fold-toggle");
+    const middle = el("div", "diff-fold-lines output-fold-lines");
+    const localToggle = el("button", "quiet-button output-fold-local");
+    toggle.type = localToggle.type = "button";
+    toggle.disabled = wireFold && !canLoad;
+    fold.append(toggle, middle);
+    let fullText;
+    let middleCount = 0;
+    let loading = false;
+    const copy = copyButton(() => fullText ?? preview);
+    heading.append(el("span", "muted", "输出预览"));
+    if (truncated && !canLoad) heading.append(pill("已截断", "warm"));
+    if (canLoad || !wireFold) heading.append(localToggle);
+    heading.append(copy);
+    block.append(heading, viewport);
+
+    const rows = (lines) => lines.map((line) => el("span", "output-line", line));
+    const setExpanded = (expanded, foldLabel, headerLabel = expanded ? "折叠中间" : "展开全部") => {
+      viewport.dataset.expanded = String(expanded);
+      fold.dataset.collapsed = String(!expanded);
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.textContent = foldLabel;
+      middle.hidden = !expanded;
+      localToggle.textContent = headerLabel;
+    };
+    const setLocalExpanded = (expanded) => setExpanded(expanded,
+      `${expanded ? "收起中间" : "⋯ 展开中间"} ${middleCount} 行输出`);
+    const showLocalOutput = (lines, expanded) => {
+      if (lines.length < minLines) {
+        viewport.replaceChildren(...rows(lines), fold);
+        setExpanded(true, "收起预览", "收起预览");
+        middle.hidden = true;
+        return;
+      }
+      const middleLines = lines.slice(OUTPUT_FOLD_HEAD, -OUTPUT_FOLD_TAIL);
+      middleCount = middleLines.length;
+      const fragment = document.createDocumentFragment();
+      for (const line of middleLines) fragment.append(el("span", "output-line", line));
+      middle.replaceChildren(fragment);
+      viewport.replaceChildren(...rows(lines.slice(0, OUTPUT_FOLD_HEAD)), fold, ...rows(lines.slice(-OUTPUT_FOLD_TAIL)));
+      setLocalExpanded(expanded);
+    };
+    const showWirePreview = () => {
+      const head = previewLines.slice(0, OUTPUT_FOLD_HEAD);
+      const tail = event.output_tail ? splitOutputLines(event.output_tail).slice(-OUTPUT_FOLD_TAIL) : [];
+      if (previewLines.length === 1 && head[0].length > 360) {
+        const clipped = sliceStartCodePoints(head[0], 360);
+        if (clipped !== head[0]) head[0] = clipped + "…";
+      }
+      if (tail.length === 1 && tail[0].length > 240) {
+        const clipped = sliceEndCodePoints(tail[0], 240);
+        if (clipped !== tail[0]) tail[0] = "…" + clipped;
+      }
+      const hidden = Number.isInteger(event.output_lines) ? event.output_lines - head.length - tail.length : 0;
+      const label = hidden > 0 ? `展开中间 ${hidden} 行输出` : "展开全部输出";
+      viewport.replaceChildren(...rows(head), fold, ...rows(tail));
+      setExpanded(false, `⋯ ${label}（共 ${formatBytes(event.output_bytes ?? 0)}）`);
+    };
+    const toggleOutput = async () => {
+      if (loading) return;
+      if (middleCount) {
+        setLocalExpanded(middle.hidden);
+      } else if (fullText !== undefined) {
+        if (viewport.dataset.expanded === "true") showWirePreview();
+        else showLocalOutput(splitOutputLines(fullText), true);
+      } else if (canLoad) {
+        loading = toggle.disabled = localToggle.disabled = true;
+        toggle.setAttribute("aria-busy", "true");
+        toggle.textContent = "正在加载完整输出…";
+        try {
+          const payload = await loadCommandOutput(event);
+          if (typeof payload?.output !== "string") throw new Error("Command output unavailable");
+          fullText = payload.output;
+          showLocalOutput(splitOutputLines(fullText), true);
+          if (payload.truncated === true) heading.insertBefore(pill("已截断", "warm"), localToggle);
+        } catch {
+          toggle.textContent = "加载完整输出失败，点击重试";
+        } finally {
+          loading = toggle.disabled = localToggle.disabled = false;
+          toggle.setAttribute("aria-busy", "false");
+        }
+      }
+    };
+    toggle.addEventListener("click", toggleOutput);
+    localToggle.addEventListener("click", toggleOutput);
+    if (wireFold) showWirePreview();
+    else showLocalOutput(previewLines, false);
+    return block;
+  }
+
+  function renderCommand(event, options) {
+    const body = el("div", "event-body");
+    body.append(commandCodeBlock(event));
+    if (event.output_preview || event.output_truncated) {
+      body.append(renderCommandOutput(event, options));
+    }
+    const copy = copyButton(event.command ?? "");
     copy.setAttribute("aria-label", "复制命令");
     const shell = el("div", "event-command-shell");
     shell.append(disclosure("event-row event-command", commandPreview(event, false), body), copy);
@@ -303,14 +435,40 @@ window.CodexMonitorRender = (() => {
   }
 
   function renderNarration(event, final) {
+    const { text } = event;
     const node = el("article", "event-row event-message");
+    node.dataset.kind = final ? "final" : "narration";
     const heading = el("div", "event-heading");
     const label = el("span", null, final ? "最终回复" : "阶段播报");
     heading.append(label);
     if (event.truncated) heading.append(pill("已截断", "warm"));
-    heading.append(copyButton(event.text));
-    node.append(heading, renderRichText(event.text));
-    return { node, label };
+    heading.append(copyButton(text));
+    const body = el("div", "event-message-body");
+    body.append(renderRichText(text));
+    node.append(heading, body);
+    let expand;
+    if (!final && (text.length > 420 || text.split("\n").length > 7)) {
+      node.dataset.collapsible = "true";
+      node.dataset.expanded = "false";
+      expand = el("button", "quiet-button narration-expand", "展开全文");
+      expand.type = "button";
+      expand.setAttribute("aria-expanded", "false");
+      function setExpanded(expanded) {
+        node.dataset.expanded = String(expanded);
+        expand.setAttribute("aria-expanded", String(expanded));
+        expand.textContent = expanded ? "收起" : "展开全文";
+      }
+      expand.addEventListener("click", () => setExpanded(node.dataset.expanded !== "true"));
+      body.addEventListener("focusin", () => setExpanded(true));
+      node.append(expand);
+    }
+    function promote() {
+      node.dataset.kind = "final";
+      node.dataset.expanded = "true";
+      label.textContent = "最终回复";
+      if (expand) expand.hidden = true;
+    }
+    return { node, label, promote };
   }
 
   function renderFileChange(change) {
@@ -326,9 +484,9 @@ window.CodexMonitorRender = (() => {
     return details;
   }
 
-  function renderEvent(event) {
+  function renderEvent(event, options = {}) {
     switch (event.kind) {
-      case "command_completed": return renderCommand(event);
+      case "command_completed": return renderCommand(event, options);
       case "reasoning": {
         const preview = cleanPreview(event.text);
         const body = el("div", "event-body reasoning-body");
@@ -350,8 +508,12 @@ window.CodexMonitorRender = (() => {
       default: {
         const titles = { error: "错误", malformed_event: "事件格式错误", oversized_event: "事件超出大小限制" };
         const node = el("article", "event-row event-error");
-        node.append(el("strong", null, titles[event.kind]),
-          el("pre", null, (event.message || formatBytes(event.raw_bytes)) + (event.truncated ? "（已截断）" : "")));
+        const message = event.message || formatBytes(event.raw_bytes);
+        const heading = el("div", "event-heading");
+        heading.append(el("strong", null, titles[event.kind]), copyButton(message));
+        const body = el("pre", null, message + (event.truncated ? "（已截断）" : ""));
+        body.tabIndex = 0;
+        node.append(heading, body);
         return node;
       }
     }
@@ -1738,7 +1900,7 @@ window.CodexMonitorRender = (() => {
     card.setAttribute("aria-pressed", "false");
     card.addEventListener("click", () => onSelect(card.dataset.dispatchKey));
     const heading = el("span", "dispatch-head");
-    const title = el("strong", "truncate", dispatchTitle(run));
+    const title = el("strong", "dispatch-card-title", dispatchTitle(run));
     title.title = dispatchTitle(run);
     heading.append(dot({ tone }), title, pill(label, tone));
     const breakdown = dispatchBreakdown(run);
@@ -2111,7 +2273,7 @@ window.CodexMonitorRender = (() => {
     el, icon, pill, dot, terminal, unifiedStatus, statusBadge, setDisplayTitle, runSettings, renderProgress, renderDispatch,
     dispatchKey, dispatchTitle, renderDispatchDetail, updateDispatchTimes,
     renderGpuSummary, formatAge, syncGpuPanel,
-    duration, formatBytes, stripShellWrapper, commandPreview, renderEvent, renderNarration,
+    duration, formatBytes, stripShellWrapper, renderActiveCommand, renderEvent, renderNarration,
     buildDiffIndex, matchDiffFile, displayChangePath, hydrateFileDiff,
     copyButton, renderMarkdown, renderPrettyJson, renderRichText, verificationState, renderArtifacts,
   };

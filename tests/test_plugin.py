@@ -137,9 +137,13 @@ class AntigravityPluginTests(TempDirTestCase):
             self.assertEqual(stat.S_IMODE(shim.stat().st_mode), 0o755, shim)
 
     def test_dispatch_remote_telemetry_and_schema_preflight(self):
-        self.assertTrue(context_telemetry._is_remote_tool_call(
+        self.assertFalse(context_telemetry._is_remote_tool_call(
             "run_command",
             {"CommandLine": f'"{SCRIPTS / "remote_dispatch.sh"}" status --run-dir /tmp/r1'},
+        ))
+        self.assertTrue(context_telemetry._is_remote_tool_call(
+            "run_command",
+            {"CommandLine": f'"{SCRIPTS / "remote_dispatch.sh"}" logs --run-dir /tmp/r1'},
         ))
         for filename in ("cluster-inventory-schema.json", "dispatch-manifest-schema.json"):
             with self.subTest(schema=filename):
@@ -268,9 +272,10 @@ class AntigravityPluginTests(TempDirTestCase):
         self.assertEqual(set(result), {"decision", "reason"})
         self.assertEqual(result["decision"], "deny")
         for fragment in (
+            "通常 <= 200 行", "护栏硬上限为 <= 450 行且 <= 32,768 字节",
             "StartLine/EndLine", "CODEX_READ_GUARD=off", "全文读取", "定向 rg",
             'invoke_subagent(TypeName="research", Model="flash")',
-            "目标文件或符号", "<= 6", "<= 200", "<= 8", "path:line", "未解决的问题",
+            "目标文件或符号", "<= 6", "每段 <= 200 行", "<= 8", "path:line", "未解决的问题",
             'Model="inherit"', "跨模块架构或状态流审计", "范围和停止条件",
         ):
             self.assertIn(fragment, result["reason"])
@@ -615,8 +620,9 @@ class AntigravityPluginTests(TempDirTestCase):
             self.assertEqual(decision(jsonl)["decision"], "deny")
             bounded = decision(jsonl, StartLine=1, EndLine=20)
             self.assertEqual(bounded["decision"], "deny")
-            self.assertIn("32,768", bounded["reason"])
-            self.assertIn("rg", bounded["reason"])
+            self.assertIn("请缩小行范围至 32,768 字节以内，或用 rg 或简短的 python3", bounded["reason"])
+            self.assertIn(read_guard.RESEARCH_ROUTING, bounded["reason"])
+            self.assertNotIn("<= 450 行", bounded["reason"])
             self.assertEqual(decision(jsonl, StartLine=5, EndLine=10)["decision"], "allow")
             self.assertEqual(decision(jsonl, {"CODEX_READ_GUARD_MAX_SLICE_BYTES": "41000"},
                                       limit=20)["decision"], "allow")
@@ -626,8 +632,12 @@ class AntigravityPluginTests(TempDirTestCase):
                 stream.truncate(2 * 1024 * 1024 + 1)
             with mock.patch("codex_orch.read_guard.open", create=True) as open_guard:
                 self.assertEqual(decision(huge)["decision"], "deny")
-                self.assertEqual(decision(huge, EndLine=20)["decision"], "deny")
+                unverifiable = decision(huge, StartLine=1, EndLine=20)
                 open_guard.assert_not_called()
+            self.assertEqual(unverifiable["decision"], "deny")
+            self.assertIn("无法确认所选片段不超过 32,768 字节。请直接用 rg 或简短的 python3", unverifiable["reason"])
+            self.assertIn(read_guard.RESEARCH_ROUTING, unverifiable["reason"])
+            self.assertNotIn("StartLine/EndLine", unverifiable["reason"])
 
             env = {"HOME": str(root), "ANTIGRAVITY_APP_DATA_DIR": str(root / "app")}
             for parent, expected in (
@@ -774,3 +784,18 @@ class AntigravityPluginTests(TempDirTestCase):
             self.assertEqual(decision(ByteOffset=len(long_line), StartLine=1, EndLine=2), "deny")
             self.assertEqual(decision(ByteOffset=len(content) - 32_768), "allow")
             self.assertEqual(decision(ByteOffset=len(content) - 32_769), "deny")
+
+    def test_read_guard_distinguishes_offset_slice_overflow_from_scan_budget(self):
+        path = self.temp / "offset.txt"
+        path.write_bytes(b"x" * (2 * 1024 * 1024 + 1) + b"\nshort\n")
+        for line, advice in (
+            (1, "所选片段超过 32,768 字节。请缩小行范围至 32,768 字节以内，或用 rg"),
+            (2, "无法确认所选片段不超过 32,768 字节。请直接用 rg"),
+        ):
+            with self.subTest(line=line):
+                result = evaluate_read_guard({"toolCall": {"name": "read_file", "args": {
+                    "Path": str(path), "ByteOffset": 1, "StartLine": line, "EndLine": line,
+                }}}, environ={})
+                self.assertEqual(result["decision"], "deny")
+                self.assertIn(advice, result["reason"])
+                self.assertNotIn("StartLine/EndLine", result["reason"])

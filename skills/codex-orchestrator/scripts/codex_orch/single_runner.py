@@ -123,14 +123,26 @@ Host proof-of-work options (implement):
   --tdd-allow-skips        Allow skipped tests during GREEN
 """
 
-BUDGET_FOOTER = """
-## Execution Budget
-- Batch multi-file reads, searches, and JSON/log parsing into at most {max_cmds} batched python3 or shell commands instead of sequential per-file calls.
-- Never run broad repo scans (rg --files, find, ls -R) when exact paths are already named above.
+_EXECUTION_DISCIPLINE_RULES = """- Never run broad repo scans (rg --files, find, ls -R) when exact paths are already named above.
+- Prefer targeted line slices or rg searches over dumping whole large files to stdout.
 - Treat verified inline snapshots/metrics in this prompt as ground truth; do not re-read them unless checking a discrepancy.
-- Keep total command stdout under 20 KB and stop once required findings are verified.
+- Stop once required findings or verification checks are complete.
 - Do NOT read ~/.codex/skills/* or probe/scan host disks for missing runtimes when environment facts are given in the Spec.
 """
+
+BUDGET_FOOTER = (
+    "\n## Execution Budget\n"
+    "- Prefer batching multi-file reads, searches, and JSON/log parsing into focused python3 or shell commands "
+    "(~{max_cmds} commands as a soft guideline, not a hard cutoff) instead of sequential per-file calls.\n"
+    + _EXECUTION_DISCIPLINE_RULES
+)
+
+DISCIPLINE_FOOTER = (
+    "\n## Execution Discipline\n"
+    "- Prefer batching multi-file reads, searches, and JSON/log parsing into focused python3 or shell commands "
+    "instead of sequential per-file calls.\n"
+    + _EXECUTION_DISCIPLINE_RULES
+)
 
 OUTPUT_CLARITY_FOOTER = """
 ## Output Clarity Contract
@@ -178,6 +190,7 @@ class Options:
     stall_timeout: int = 0
     stdout_mode: str = ""
     no_clarity_footer: bool = False
+    no_budget_footer: bool = False
     invocation_id: str = ""
     live_group_id: str | None = None
     live_task_key: str | None = None
@@ -284,7 +297,9 @@ def parse_args(argv):
                 raise UsageError(f"conflicting modes '{options.mode}' and '{flag}'")
             positional = options.mode = flag
             continue
-        name = {"-c": "config", "-i": "image"}.get(flag, flag[2:] if flag.startswith("--") else "")
+        name = {"-c": "config", "-i": "image", "--cwd": "dir", "--cd": "dir"}.get(
+            flag, flag[2:] if flag.startswith("--") else "",
+        )
         attr = name.replace("-", "_")
         if name in BOOL_FLAGS:
             setattr(options, attr, True)
@@ -829,7 +844,9 @@ def preflight(options):
         options.review_engine = (
             "read-only-exec" if custom or not is_git or options.review_target == "tree" else "native-review"
         )
-    if options.max_cmds is None:
+    if options.max_cmds == 0:
+        options.no_budget_footer = True
+    elif options.max_cmds is None:
         options.max_cmds = profiles.default_max_cmds(config, mode=options.mode, review_engine=options.review_engine)
 
     for choice, filename in ((options.config_choice, "config.toml"), (options.rules_choice, "rules")):
@@ -1224,7 +1241,8 @@ def make_prompt(run, attempt, protected=(), protected_tests=()):
     opts = run.options
     if opts.review_engine == "native-review":
         return None
-    needs_footer = opts.max_cmds or protected or protected_tests or not opts.no_clarity_footer
+    has_discipline = not opts.no_budget_footer
+    needs_footer = has_discipline or protected or protected_tests or not opts.no_clarity_footer
     if opts.spec:
         path = Path(opts.spec)
         if not (opts.review_engine or needs_footer):
@@ -1247,6 +1265,8 @@ def make_prompt(run, attempt, protected=(), protected_tests=()):
             body += os.fsencode(footer)
     if opts.max_cmds:
         body += BUDGET_FOOTER.format(max_cmds=opts.max_cmds).encode("utf-8")
+    elif has_discipline:
+        body += DISCIPLINE_FOOTER.encode("utf-8")
     if not opts.no_clarity_footer:
         body += OUTPUT_CLARITY_FOOTER.encode("utf-8")
     if opts.review_engine:

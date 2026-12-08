@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "codex_monitor": {
+      "command": "python3",
+      "args": [
+        "-I",
+        "-B",
+        "${PLUGIN_ROOT}/sidecars/codex_monitor/mcp_server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

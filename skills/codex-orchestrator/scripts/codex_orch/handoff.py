@@ -72,7 +72,9 @@ _ARTIFACTS = ("summary.json", "parallel-summary.json", "verification.json",
 _ID = re.compile(r"[A-Za-z0-9_.-]+")
 _ATTEMPT_TAG = re.compile(r"attempt:[0-9a-f]{12}")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_RELATIVE_REFERENCE = re.compile(r"[^\s:;&#|$\\]+/[^\s:;&#|$\\]+")
+_RELATIVE_REFERENCE = re.compile(
+    r"(?!\d+(?:\.\d+)?/\d+(?:\.\d+)?$)[^\s:;&#|$=\\]+/[^\s:;&#|$=\\]+"
+)
 _DEFINITIVE_CREATE_ERRORS = (400, 401, 404, 405, 409, 413, 422, 429)
 _CONFLICT = re.compile(rb"^(?:<<<<<<< |>>>>>>> )", re.MULTILINE)
 

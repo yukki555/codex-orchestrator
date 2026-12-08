@@ -213,7 +213,7 @@ def _noise_notice(
         status = (
             f"当前上下文已直接读取 {telemetry.read_file_count} 次文件{unbounded}，"
             f"已使用 {assessment.active_tokens:,} tokens。{spike}"
-            f"{advice}。主会话仅保留 <= 200 行带 StartLine/EndLine 的局部读取。{RESEARCH_ROUTING}"
+            f"若现有证据已足够回答，请直接作答；否则{advice}，优先一步提取（如 rg -n -A 20）或委派研究。{RESEARCH_ROUTING}"
         )
     else:
         soft = assessment.soft_threshold

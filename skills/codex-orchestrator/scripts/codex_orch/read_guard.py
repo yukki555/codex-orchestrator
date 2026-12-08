@@ -59,25 +59,26 @@ def _is_exempt_path(path, environ):
     return any(real_path.is_relative_to(os.path.realpath(root)) for root in roots)
 
 
-def _offset_slice_fits(path, byte_offset, start, end, max_slice):
+def _offset_slice_overflows(path, byte_offset, start, end, max_slice):
+    """Return None if reaching the starting line exceeds the scan budget."""
     with open(path, "rb") as stream:
         stream.seek(byte_offset)
         scan_budget = _LINE_COUNT_MAX_BYTES
         for _ in range(start - 1):
             line = stream.readline(scan_budget + 1)
             if not line:
-                return True
+                return False
             scan_budget -= len(line)
             if scan_budget < 0:
-                return False
+                return None
         for _ in range(end - start + 1):
             line = stream.readline(max_slice + 1)
             if not line:
-                return True
+                return False
             max_slice -= len(line)
             if max_slice < 0:
-                return False
-    return True
+                return True
+    return False
 
 
 def evaluate_read_guard(payload, *, environ=None):
@@ -122,14 +123,14 @@ def evaluate_read_guard(payload, *, environ=None):
             end = start + limit - 1
         bounded = end is not None and 0 < end - start + 1 <= max_span
         line_count = ""
-        slice_reason = ""
+        slice_overflow = False
         if byte_offset > 0:
             if max(0, size - byte_offset) <= max_slice:
                 return allow
             if bounded and valid_start:
-                if _offset_slice_fits(path, byte_offset, start, end, max_slice):
+                slice_overflow = _offset_slice_overflows(path, byte_offset, start, end, max_slice)
+                if slice_overflow is False:
                     return allow
-                slice_reason = f"无法确认所选片段不超过 {max_slice:,} 字节。"
         elif (bounded and size <= max_slice) or (not bounded and size <= max_bytes):
             return allow
         elif size <= _LINE_COUNT_MAX_BYTES:
@@ -142,7 +143,7 @@ def evaluate_read_guard(payload, *, environ=None):
                             break
                     else:
                         return allow
-                    slice_reason = f"所选片段超过 {max_slice:,} 字节。"
+                    slice_overflow = True
                 else:
                     count = longest = 0
                     for line in stream:
@@ -153,11 +154,19 @@ def evaluate_read_guard(payload, *, environ=None):
                             and longest <= 1024 and size <= max(max_bytes, count * 512)):
                         return allow
         elif bounded:
-            slice_reason = f"无法确认所选片段不超过 {max_slice:,} 字节。"
+            slice_overflow = None
+        if slice_overflow is None:
+            guidance = f"无法确认所选片段不超过 {max_slice:,} 字节。请直接"
+        elif slice_overflow:
+            guidance = f"所选片段超过 {max_slice:,} 字节。请缩小行范围至 {max_slice:,} 字节以内，或"
+        else:
+            guidance = (
+                f"请用 StartLine/EndLine 限定范围（通常 <= 200 行，"
+                f"护栏硬上限为 <= {max_span} 行且 <= {max_slice:,} 字节），或"
+            )
         reason = (
-            f"`{os.path.basename(path)}` 大小为 {size / 1024:.1f} KB{line_count}。{slice_reason}"
-            f"请用 StartLine/EndLine 限定范围（单次 <= {max_span} 行），"
-            "或用 rg 或简短的 python3 命令提取所需片段或统计摘要。"
+            f"`{os.path.basename(path)}` 大小为 {size / 1024:.1f} KB{line_count}。{guidance}"
+            "用 rg 或简短的 python3 命令提取所需片段或统计摘要。"
             f"{RESEARCH_ROUTING}"
             "确需全文时，可设置 CODEX_READ_GUARD=off，或由用户明确要求“全文读取”。"
         )

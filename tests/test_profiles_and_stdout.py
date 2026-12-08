@@ -50,8 +50,8 @@ class ProfilesAndStdoutTests(CodexTestCase):
     def test_run_codex_routes_defaults_and_cli_speed_overrides(self):
         sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
         for name, args, model, effort, speed in (
-            ("implement", ("implement",), sol, "high", "ultrafast"),
-            ("sol-fast-preset", ("implement", "--fast"), sol, "medium", "ultrafast"),
+            ("implement", ("implement",), sol, "high", "fast"),
+            ("sol-fast-preset", ("implement", "--fast"), sol, "medium", "fast"),
             ("sol-explicit-default", ("implement", "--effort", "max", "--speed", "default"),
              sol, "max", "default"),
             ("sol-high-override", ("implement", "--effort", "high", "--speed", "fast"),
@@ -90,15 +90,15 @@ class ProfilesAndStdoutTests(CodexTestCase):
         config = profiles.load_profiles(PROFILES)
         sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
         for mode, prior, model, effort, speed, verbosity, stdout_mode, timeout, commands in (
-            ("implement", None, sol, "high", "ultrafast", "low", "facts", 1200, 24),
+            ("implement", None, sol, "high", "fast", "low", "facts", 1200, 0),
             ("consult", None, astra, "high", "fast", "medium", "auto", 300, 12),
-            ("review", None, astra, "max", "fast", "high", "compact", 1800, 16),
-            ("critique", None, astra, "max", "fast", "high", "compact", 1800, 16),
-            ("research", None, astra, "xhigh", "fast", "high", "compact", 1800, 18),
-            ("analyze", None, astra, "xhigh", "fast", "high", "compact", 1800, 18),
-            ("resume", None, astra, "high", "fast", "medium", "compact", 600, 16),
-            ("resume", sol, sol, "high", "ultrafast", "medium", "compact", 600, 16),
-            ("resume", astra, astra, "high", "fast", "medium", "compact", 600, 16),
+            ("review", None, astra, "max", "fast", "high", "compact", 1800, 24),
+            ("critique", None, astra, "max", "fast", "high", "compact", 1800, 24),
+            ("research", None, astra, "xhigh", "fast", "high", "compact", 1800, 24),
+            ("analyze", None, astra, "xhigh", "fast", "high", "compact", 1800, 24),
+            ("resume", None, astra, "high", "fast", "medium", "compact", 600, 0),
+            ("resume", sol, sol, "high", "fast", "medium", "compact", 600, 0),
+            ("resume", astra, astra, "high", "fast", "medium", "compact", 600, 0),
         ):
             with self.subTest(mode=mode, prior=prior):
                 self.assertEqual(profiles.resolve_execution_profile(config, mode=mode, prior_model=prior),
@@ -108,21 +108,21 @@ class ProfilesAndStdoutTests(CodexTestCase):
                 self.assertEqual(profiles.default_timeout(config, mode=mode), timeout)
                 self.assertEqual(profiles.default_max_cmds(config, mode=mode), commands)
         self.assertEqual(profiles.resolve_execution_profile(config, mode="implement", fast_mode=True),
-                         (sol, "medium", "ultrafast", []))
+                         (sol, "medium", "fast", []))
         self.assertEqual(profiles.default_max_cmds(config, mode="review", review_engine="native-review"), 0)
         for model, prior_effort, overrides, expected in (
             (astra, "max", {}, (astra, "max", "fast", [])),
-            (sol, "high", {}, (sol, "high", "ultrafast", [])),
+            (sol, "high", {}, (sol, "high", "fast", [])),
             (sol, "max", {}, (sol, "max", "default", [])),
-            (sol, "medium", {}, (sol, "medium", "ultrafast", [])),
-            (sol, "max", {"effort": "high"}, (sol, "high", "ultrafast", [])),
+            (sol, "medium", {}, (sol, "medium", "fast", [])),
+            (sol, "max", {"effort": "high"}, (sol, "high", "fast", [])),
             (astra, "max", {"model": astra}, (astra, "max", "fast", [])),
             (astra, "max", {"model": "gpt-5"}, ("gpt-5", "high", "fast", [])),
-            (astra, "max", {"model": sol}, (sol, "high", "ultrafast", [])),
+            (astra, "max", {"model": sol}, (sol, "high", "fast", [])),
             (astra, "max", {"model": sol, "effort": "max"}, (sol, "max", "default", [])),
-            (astra, "max", {"fast_mode": True}, (sol, "medium", "ultrafast", [])),
+            (astra, "max", {"fast_mode": True}, (sol, "medium", "fast", [])),
             (astra, "max", {"profile_name": "custom"}, ("inherit", "inherit", "inherit", [])),
-            *((sol, prior_effort, {}, (sol, "high", "ultrafast", []))
+            *((sol, prior_effort, {}, (sol, "high", "fast", []))
               for prior_effort in (None, "", "inherit", "invalid")),
         ):
             with self.subTest(prior_model=model, prior_effort=prior_effort, overrides=overrides):
@@ -307,11 +307,25 @@ class ProfilesAndStdoutTests(CodexTestCase):
                 self.assertEqual(prompt.exists(), effective)
                 body = (prompt if effective else spec).read_text(encoding="utf-8")
                 self.assertEqual("## Execution Budget" in body, budget)
+                self.assertEqual("Prefer targeted line slices" in body, budget)
+                self.assertNotIn("## Execution Discipline", body)
+                self.assertNotIn("under 20 KB", body)
                 self.assertEqual("## Output Clarity Contract" in body, clarity)
                 self.assertNotIn("concise", body)
                 self.assertIs(summary["clarity_footer"], clarity)
                 if budget and clarity:
                     self.assertLess(body.index("## Execution Budget"), body.index("## Output Clarity Contract"))
+        self.out = self.temp / "implement-default-discipline"
+        self._run_single("implement", "--dir", self.corpus, "--spec", spec)
+        impl_summary = self._read_json(self.out / "summary.json")
+        impl_body = (Path(impl_summary["attempt_dir"]) / "effective_prompt.md").read_text(encoding="utf-8")
+        self.assertEqual(impl_summary["max_cmds"], 0)
+        self.assertFalse(impl_summary["budget_exceeded"])
+        self.assertIsNone(impl_summary["budget_utilization"])
+        self.assertIn("## Execution Discipline", impl_body)
+        self.assertIn("Prefer targeted line slices", impl_body)
+        self.assertNotIn("## Execution Budget", impl_body)
+        self.assertNotIn("under 20 KB", impl_body)
 
     def test_run_codex_structured_validates_last_message(self):
         complete = {
@@ -458,12 +472,12 @@ class ProfilesAndStdoutTests(CodexTestCase):
             ("astra-max", astra, {"effort": "max"}, (), "max", "fast"),
             ("override", astra, {"effort": "max"}, ("--effort", "high"), "high", "fast"),
             ("sol-max", sol, {"effort": "max"}, (), "max", "default"),
-            ("missing", sol, {}, (), "high", "ultrafast"),
-            ("empty", sol, {"effort": ""}, (), "high", "ultrafast"),
-            ("inherit", sol, {"effort": "inherit"}, (), "high", "ultrafast"),
-            ("invalid", sol, {"effort": "unknown"}, (), "high", "ultrafast"),
-            ("non-string", sol, {"effort": 5}, (), "high", "ultrafast"),
-            ("nul", sol, {"effort": "max\0"}, (), "high", "ultrafast"),
+            ("missing", sol, {}, (), "high", "fast"),
+            ("empty", sol, {"effort": ""}, (), "high", "fast"),
+            ("inherit", sol, {"effort": "inherit"}, (), "high", "fast"),
+            ("invalid", sol, {"effort": "unknown"}, (), "high", "fast"),
+            ("non-string", sol, {"effort": 5}, (), "high", "fast"),
+            ("nul", sol, {"effort": "max\0"}, (), "high", "fast"),
         ):
             with self.subTest(case=name):
                 thread_id = f"prior-{name}"

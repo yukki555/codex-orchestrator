@@ -34,14 +34,14 @@ The v4.5.0 defaults come from [`config/profiles.json`](../config/profiles.json).
 
 | Mode | Model | Effort | Speed | Verbosity | Wall timeout | Command budget |
 | --- | --- | --- | --- | --- | --- | --- |
-| `implement` | `gpt-6.2-sol` | `high` | `ultrafast` | `low` | 1200 s | 24 |
-| `consult` | `gpt-6.2-astra` | `high` | `fast` | `medium` | 300 s | 12 |
-| `review` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 16 for exec, 0 for native |
-| `critique` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 16 |
-| `research`, `analyze` | `gpt-6.2-astra` | `xhigh` | `fast` | `high` | 1800 s | 18 |
-| `resume` | Prior model, or `gpt-6.2-astra` | Prior effort, or high | Model capability | `medium` | 600 s | 16 |
+| `implement` | `gpt-6.2-sol` | `high` | `fast` | `low` | 1200 s | 0 (qualitative discipline) |
+| `consult` | `gpt-6.2-astra` | `high` | `fast` | `medium` | 300 s | 12 (soft guideline) |
+| `review` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 24 for exec (soft guideline), 0 for native |
+| `critique` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 24 (soft guideline) |
+| `research`, `analyze` | `gpt-6.2-astra` | `xhigh` | `fast` | `high` | 1800 s | 24 (soft guideline) |
+| `resume` | Prior model, or `gpt-6.2-astra` | Prior effort, or high | Model capability | `medium` | 600 s | 0 (qualitative discipline) |
 
-`effort_by_mode` falls back to `defaults.effort`. For `resume`, `prior_effort` comes from the prior summary. Missing, empty, `inherit`, or invalid values use the bundled `resume` default of `high`. Explicit `--effort` overrides the recovered effort. `--fast` and an explicit Codex `--profile` take precedence over prior model and effort. With no other overrides, `--fast` selects `gpt-6.2-sol medium ultrafast` and `--profile` inherits routing.
+`effort_by_mode` falls back to `defaults.effort`. For `resume`, `prior_effort` comes from the prior summary. Missing, empty, `inherit`, or invalid values use the bundled `resume` default of `high`. Explicit `--effort` overrides the recovered effort. `--fast` and an explicit Codex `--profile` take precedence over prior model and effort. With no other overrides, `--fast` selects `gpt-6.2-sol medium fast` and `--profile` inherits routing.
 
 Under the default isolated config, the bundled profiles request `model_reasoning_summary="detailed"` for `gpt-6.2-sol` and `gpt-6.2-astra`, as verified with `codex-cli 0.172.0`. Use `-c 'model_reasoning_summary="none"'` to disable the request or pass `"auto"`, `"concise"`, or `"detailed"` explicitly. The wrapper also omits the default with `--use-user-config`, `--profile`, `--with-mcp`, or `-c` overrides of `model` or `model_provider`. Resume requires an explicit `--model` or a model recovered from verified prior metadata. `codex_monitor` shows completed, non-empty reasoning summaries under `思考` in the live stream.
 

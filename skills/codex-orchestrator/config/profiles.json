@@ -36,13 +36,13 @@
       "default": "auto"
     },
     "max_cmds_by_mode": {
-      "implement": 24,
-      "research": 18,
-      "analyze": 18,
+      "implement": 0,
+      "research": 24,
+      "analyze": 24,
       "consult": 12,
-      "critique": 16,
-      "resume": 16,
-      "review_exec": 16,
+      "critique": 24,
+      "resume": 0,
+      "review_exec": 24,
       "review_native": 0
     },
     "schema_by_mode": {
@@ -62,7 +62,7 @@
       "analyze": "xhigh"
     },
     "speed_by_mode": {
-      "implement": "ultrafast",
+      "implement": "fast",
       "consult": "fast",
       "review": "fast",
       "critique": "fast",
@@ -82,11 +82,12 @@
   },
   "models": {
     "gpt-6.2-sol": {
-      "supports_ultrafast": true,
+      "supports_ultrafast": false,
+      "downgrade_ultrafast_to": "fast",
       "supports_verbosity": true,
       "default_reasoning_summary": "detailed",
-      "low_medium_speed": "ultrafast",
-      "high_speed": "ultrafast",
+      "low_medium_speed": "fast",
+      "high_speed": "fast",
       "max_speed": "default"
     },
     "gpt-6.2-astra": {

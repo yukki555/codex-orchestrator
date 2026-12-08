@@ -461,10 +461,7 @@ class TelemetryTests(HandoffFixture):
                 "scancel 123",
                 "python3 -B /tools/pai_ctl.py status job",
                 "python3.9 /tools/pai_dlc_adapter.py",
-                "timeout 10 /tools/remote_dispatch.sh ps",
                 "/bin/bash /tools/remote_dispatch.sh overview",
-                "codex-orch dispatch status --run example",
-                "co dispatch ps",
                 "rsync -avze 'ssh -p 2222' a b",
                 "rsync --rsh=/usr/bin/ssh a b",
                 "rsync a rsync://host/module", "rsync a user@host:/target",
@@ -487,6 +484,71 @@ class TelemetryTests(HandoffFixture):
                     activity = self.read_telemetry()
                     self.assertEqual((activity.remote_cmd_count, activity.remote_turn_streak),
                                      (expected, expected))
+
+    def test_remote_activity_ignores_heredoc_bodies(self):
+        for operator, terminator in (
+            ("<<EOF", "EOF"), ("<<'PY'", "PY"), ('<<"EOF"', "EOF"),
+            (r"<<\EOF", "EOF"), ("<<-EOF", "\tEOF"), ("<<-'EOF'", "\tEOF"),
+        ):
+            for body in ("ssh host ls\npai_ctl.py host\ncodex-orch dispatch start",
+                         'ssh host "unterminated\npai_ctl.py host\ncodex-orch dispatch start'):
+                with self.subTest(operator=operator, body=body):
+                    command = f"python3 - {operator}\n{body}\n{terminator}"
+                    self.write_transcript(planner(100, calls=[tool_call("run_command", command=command)]))
+                    self.assertEqual(self.read_telemetry().remote_cmd_count, 0)
+
+        for command, expected in (
+            ("cat <<'FIRST' <<-SECOND\nssh host ls\nFIRST\n\tpai_ctl.py host\n\tSECOND", 0),
+            ("cat <<-EOF\nlocal text\n\tEOF\nssh host ls", 1),
+            ("cat <<'FIRST' <<-SECOND\nlocal text\nFIRST\nlocal text\n\tSECOND\nssh host ls", 1),
+            ("rg -n '<<EOF' file && ssh host ls", 1),
+            ('echo "a <<EOF"\nssh host ls', 1),
+            ("python3 -c 'pass' <<< 'hello'\nssh host ls", 1),
+            ("ssh host 'bash -s' <<'EOF'\nlocal text\nEOF", 1),
+        ):
+            with self.subTest(command=command):
+                self.write_transcript(planner(100, calls=[tool_call("run_command", command=command)]))
+                self.assertEqual(self.read_telemetry().remote_cmd_count, expected)
+
+    def test_remote_activity_excludes_offline_dispatch_and_cli_help(self):
+        for expected, commands in (
+            (0, (
+                "codex-orch dispatch",
+                "codex-orch dispatch --help",
+                "co dispatch validate --manifest m.json",
+                "codex-orch dispatch status --run r1",
+                "codex-orch dispatch ps",
+                "co dispatch ps",
+                "codex-orch dispatch receipt --run r1 --task t1",
+                "co dispatch start -h --manifest m.json",
+                "remote_dispatch.sh stop --help",
+                "timeout 10 /tools/remote_dispatch.sh ps",
+                "sh ./remote_dispatch.sh receipt --run r1 --task t1",
+                "bash ./remote_dispatch.sh start --help",
+                "zsh -x ./remote_dispatch.sh -h",
+                "python3 -B pai_ctl.py --help",
+                "python3 -B pai_ctl.py jobs --help",
+                "./pai_ctl.py host -h",
+                "python ./pai_dlc_adapter.py submit -h",
+                "./pai_dlc_adapter.py --help",
+            )),
+            (1, (
+                "codex-orch dispatch start --manifest m.json",
+                "co dispatch plan --manifest m.json",
+                "remote_dispatch.sh logs --run r1",
+                "sh ./remote_dispatch.sh wait --run r1",
+                "python3 -B pai_ctl.py host -p hz",
+                "./pai_ctl.py jobs",
+                "python ./pai_dlc_adapter.py submit",
+                "./pai_dlc_adapter.py update",
+                "ssh host 'codex-orch dispatch --help'",
+                "ssh host 'codex-orch dispatch status --run r1'",
+            )),
+        ):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.write_transcript(planner(100, calls=[tool_call("run_command", command=command)]))
+                    self.assertEqual(self.read_telemetry().remote_cmd_count, expected)
 
     def test_chain_mode_tags_accept_supported_modes_only(self):
         for mode in ("auto", "propose", "off", "foo"):

@@ -3,6 +3,7 @@
 import json
 import os
 from contextlib import contextmanager
+from unittest import mock
 
 if __package__:
     from ._support import TempDirTestCase
@@ -84,8 +85,116 @@ class LiveEventsTests(TempDirTestCase):
         self.assertEqual([event["item_id"] for event in first["events"][2:]], ["one", "two"])
         self.assertEqual([event["item_id"] for event in second["events"]], ["two", "one"])
         self.assert_fields(second["events"][0], kind="command_completed", status="failed", exit_code=7,
-                           output_bytes=4200, output_preview="字" * 1365, output_truncated=True)
+                           output_bytes=4200, output_preview="字" * 1365, output_truncated=True,
+                           output_tail="字" * 35, output_lines=1)
+        self.assertNotIn("output_tail", second["events"][1])
+        self.assertNotIn("output_lines", second["events"][1])
         self.assertEqual(second["next_offset"], len(content))
+
+    def test_command_output_tail_keeps_complete_lines_and_utf8_boundaries(self):
+        prefix = "x" * 4095
+        cases = (
+            (prefix + "汉\n", "汉\n", 1),
+            (prefix + "汉" * 750, "汉" * 682, 1),
+            (prefix + "汉" * 750 + "\n--token tail-canary\nlast\n",
+             "--token [REDACTED]\nlast\n", 3),
+            (prefix + "y" * 3000 + "\n", "y" * 2047 + "\n", 1),
+            ("a" * 4096 + "b" * 2042 + "\nlast\n", "b" * 2042 + "\nlast\n", 2),
+            ("a" * 4200 + "\nboundary\n" + "z" * 2038 + "\n", "boundary\n" + "z" * 2038 + "\n", 3),
+        )
+        for output, tail, lines in cases:
+            with self.subTest(lines=lines, tail_bytes=len(tail.encode())):
+                with self.events_file(line(item("item.completed", "command_execution", output=output))) as fd:
+                    event, = self.page(fd)["events"]
+                self.assert_fields(event, output_preview=output[:4096] if output.isascii() else prefix,
+                                   output_tail=tail, output_lines=lines, output_truncated=True,
+                                   output_bytes=len(output.encode()))
+                self.assertLessEqual(len(event["output_tail"].encode()), 2048)
+
+    def test_raw_http_headers_are_redacted_in_command_preview_tail_and_full_output(self):
+        headers = (
+            ("Cookie:", "session=canary-cookie; other=canary-other"),
+            ("  < Set-Cookie:", "session=canary-set-cookie; Secure"),
+            ("\t> Authorization:", "Bearer canary-auth"),
+            ("> Proxy-Authorization:", "Basic canary-proxy"),
+            ("x-api-key:", "canary-api-key"),
+            ("X-Sidecar-Token:", "canary-sidecar"),
+            ("X-Auth:", "canary-x-auth"),
+            ("X-Auth-Session:", "canary-session"),
+            ("X-Refresh-Token:", "canary-refresh"),
+        )
+        suffix = "User-Agent: example\r\n"
+        raw_headers = "".join(f"{name}  {value}\r\n" for name, value in headers) + suffix
+        redacted_headers = "".join(f"{name} [REDACTED]\r\n" for name, _ in headers) + suffix
+        filler = "x" * 7000 + "\n"
+        self.assertEqual(live_events.redact_untrusted_text(raw_headers), redacted_headers)
+        record = line(item("item.completed", "command_execution", output=raw_headers + filler + raw_headers))
+        with self.events_file(record) as fd:
+            event, = self.page(fd)["events"]
+            full = live_events.read_command_output(fd, run_id=RUN_ID, start_offset=0, end_offset=len(record))
+        self.assertEqual(event["output_preview"], (redacted_headers + filler)[:4096])
+        self.assertEqual(event["output_tail"], redacted_headers)
+        self.assertEqual(full["output"], redacted_headers + filler + redacted_headers)
+
+    def test_read_command_output_reads_only_selected_span_and_redacts_full_output(self):
+        prefix = line({"type": "turn.started"})
+        output = "--token head-canary\n" + "字" * 1600 + "\nOPENAI_API_KEY=tail-canary\n"
+        expected = "--token [REDACTED]\n" + "字" * 1600 + "\nOPENAI_API_KEY=[REDACTED]\n"
+        command = line(item("item.completed", "command_execution", id="cmd", aggregated_output=output,
+                            output="ignored")).rstrip(b"\n")
+        with self.events_file(prefix + command) as fd:
+            start, end = len(prefix), len(prefix + command)
+            info = os.fstat(fd)
+            generation = f"{RUN_ID}:{info.st_dev}:{info.st_ino}"
+            options = {"run_id": RUN_ID, "start_offset": start, "end_offset": end}
+            os.lseek(fd, 7, os.SEEK_SET)
+            with mock.patch.object(live_events.os, "pread", wraps=os.pread) as pread:
+                result = live_events.read_command_output(fd, **options, item_id="cmd", expected_generation=generation)
+                self.assertEqual(pread.call_args_list, [mock.call(fd, 1, start - 1), mock.call(fd, len(command), start)])
+            self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 7)
+            self.assertEqual(result, {
+                "v": 1, **options, "generation": generation, "item_id": "cmd", "output": expected,
+                "output_bytes": len(output.encode()), "truncated": False,
+            })
+            capped = live_events.read_command_output(fd, **options, max_output_bytes=21)
+            self.assert_fields(capped, output="--token [REDACTED]\n", output_bytes=len(output.encode()), truncated=True)
+            with self.assertRaises(live_events.CommandOutputNotFoundError):
+                live_events.read_command_output(fd, **options, item_id="other")
+
+    def test_read_command_output_rejects_invalid_spans_and_stale_files(self):
+        command = line(item("item.completed", "command_execution", id="cmd"))
+        with self.events_file(command * 2) as fd:
+            def read(start=0, end=len(command), **kwargs):
+                return live_events.read_command_output(fd, run_id=RUN_ID, start_offset=start, end_offset=end, **kwargs)
+
+            for start, end in ((False, len(command)), (0, True), ("0", len(command)), (0, 1.0),
+                               (-1, len(command)), (5, 5), (5, 4), (1, len(command)), (0, len(command) - 1)):
+                with self.subTest(start=start, end=end), self.assertRaises(live_events.InvalidOffsetError):
+                    read(start, end)
+            with self.assertRaises(live_events.InvalidOffsetError):
+                read(max_line_bytes=len(command) - 1)
+            with self.assertRaisesRegex(live_events.InvalidOffsetError, "span must cover a single JSONL record"):
+                read(end=len(command) * 2)
+            for opts in ({"end": len(command) * 2 + 1}, {"expected_generation": "stale"}):
+                with self.subTest(opts=opts), self.assertRaises(live_events.ResetRequiredError) as error:
+                    read(**opts)
+                self.assertEqual(error.exception.generation, self.page(fd)["generation"])
+            with mock.patch.object(live_events.os, "pread", return_value=command[:-1]):
+                with self.assertRaises(live_events.ResetRequiredError):
+                    read()
+
+    def test_read_command_output_rejects_non_command_and_invalid_json_lines(self):
+        for raw in (
+            line({"type": "thread.started"}),
+            line(item("item.started", "command_execution")),
+            line(item("item.completed", "agent_message")),
+            line({"type": "item.completed", "item": []}),
+            b"[]\n", b"{invalid}\n",
+            line(item("item.completed", "command_execution", exit_code=float("nan"))),
+        ):
+            with self.subTest(raw=raw), self.events_file(raw) as fd:
+                with self.assertRaises(live_events.CommandOutputNotFoundError):
+                    live_events.read_command_output(fd, run_id=RUN_ID, start_offset=0, end_offset=len(raw))
 
     def test_file_changes_and_agent_message_projection(self):
         message = "z" * (24 * 1024)
@@ -188,6 +297,8 @@ class LiveEventsTests(TempDirTestCase):
             "export ACCESS_TOKEN='canary-fifteen with spaces'", "OPENAI_API_KEY=canary-sixteen",
             r"APP_COOKIE=canary-seventeen\ with\ spaces; echo ok", "credential=canary-eighteen",
             "sk-12345678901234567890", "https://user:canary-nineteen@example.test",
+            '-H "Set-Cookie: session=canary-set-cookie"', '-H "Proxy-Authorization: Basic canary-proxy"',
+            '-H "X-Sidecar-Token: canary-sidecar"', '-H "X-Refresh-Token: canary-refresh"',
             'export "ACCESS_TOKEN=canary-twenty with spaces"',
             '\"--token\" canary-twenty-one', "--secret " + chr(92) + "\n  'canary-twenty-two'",
             "-H $'Cookie: session=canary-twenty-three'",

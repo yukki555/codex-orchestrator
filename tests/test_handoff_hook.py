@@ -75,7 +75,8 @@ class HookTests(HandoffFixture):
             self.write_transcript(planner(80000, calls=calls))
             message = self.message(self.hook())["systemMessage"]
             self.assertIn("read_noise]", message)
-            self.assertIn("累计和跨文件", message)
+            self.assertIn("若现有证据已足够回答，请直接作答；否则请减少累计和跨文件直接读取", message)
+            self.assertIn("rg -n -A 20", message)
             self.assertNotIn("整文件 read_file", message)
 
     def test_ls_rpc_backoff_is_address_scoped_and_cleared_on_success(self):
@@ -147,9 +148,20 @@ class HookTests(HandoffFixture):
         self.write_transcript(self.noise_plan(reads=8, subagent="Research"),
                               checkpoint(2), self.noise_plan(reads=8))
         self.assert_nudge(self.hook(), "read_noise", "8 次", "80,000 tokens", "research",
-                          "8 次未限定范围", "请停止继续整文件 read_file", "StartLine/EndLine")
+                          "8 次未限定范围", "若现有证据已足够回答，请直接作答；否则请停止继续整文件 read_file",
+                          "rg -n -A 20")
         self.assertEqual(self.hook(), {})
         self.assertEqual(self.state()["fired_nudges"], ["read_noise"])
+
+    def test_read_noise_reports_accumulated_pressure_for_bounded_reads(self):
+        calls = [tool_call("read_file", Path=f"/workspace/item-{index}", StartLine=1, EndLine=10)
+                 for index in range(8)]
+        result = self.hook_with_transcript(planner(80000, calls=calls))
+        self.assert_nudge(result, "read_noise", "当前上下文已直接读取 8 次文件", "80,000 tokens",
+                          "若现有证据已足够回答，请直接作答；否则请减少累计和跨文件直接读取", "rg -n -A 20",
+                          'invoke_subagent(TypeName="research", Model="flash")',
+                          "每段 <= 200 行", 'Model="inherit"')
+        self.assertNotIn("StartLine/EndLine", self.message(result)["systemMessage"])
 
     def test_read_noise_routes_bounded_research(self):
         for nudge, reads in (("read_noise", 8), ("read_noise_l2", 16)):

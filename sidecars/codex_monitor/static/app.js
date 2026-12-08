@@ -1,6 +1,9 @@
 "use strict";
 
-const boot = new URL(window.location.href);
+let boot;
+try { boot = new URL(window.location.href); } catch { boot = new URL("http://localhost/"); }
+const transport = object(window.CodexMonitorTransport) ? window.CodexMonitorTransport : null;
+let transportReady = typeof transport?.ready?.then !== "function";
 let priorState;
 try {
   const state = history.state;
@@ -37,7 +40,7 @@ const budgets = new Map();
 const rows = new Map();
 const groupOpen = new Map();
 const artifactCache = new Map();
-let scope = "current";
+let scope = transport?.defaultScope === "all" ? "all" : "current";
 let workspaceUris = [];
 let runs = [];
 let nextCursor = null;
@@ -75,9 +78,13 @@ try { diffFoldUnchanged = localStorage.getItem("codexMonitor.diffFoldUnchanged")
 let statusFilter = "all";
 let eventFilter = "all";
 let activeTab = "stream";
-let order = "desc";
+const streamOrderKey = "codexMonitor.streamOrder";
+let order = "asc";
+try { if (localStorage.getItem(streamOrderKey) === "desc") order = "desc"; } catch {}
 let replyMode = "rendered";
 let followLatest = true;
+let unreadCount = 0;
+let adjustedScrollTop = null;
 
 function selectedRun() {
   return runs.find((run) => run.run_id === codexSelectionId());
@@ -139,7 +146,7 @@ function renderRow(run) {
   }
   row.button.setAttribute("aria-pressed", String(run.run_id === codexSelectionId()));
   const status = unifiedStatus(run);
-  const title = el("strong", "truncate");
+  const title = el("strong", "run-title");
   setDisplayTitle(title, run);
   const heading = el("span", "run-heading");
   heading.append(R.dot(status), title, R.pill(status.label, status.tone));
@@ -283,6 +290,9 @@ function updateClocks() {
   if (!run) return;
   const clock = elapsed(run, now);
   $("detail-clock").textContent = clock;
+  for (const active of view.active.values()) {
+    active.clock.textContent = active.startedAt == null ? "运行中" : R.duration((now - active.startedAt) / 1000);
+  }
   if (view.metricsClock !== clock && activeTab === "artifacts") updateMetrics(run);
   const silence = $("silence");
   silence.hidden = run.phase !== "running" || terminal(run);
@@ -301,12 +311,29 @@ function showOverview(run) {
   $("detail-status").replaceChildren(R.statusBadge(unifiedStatus(run)));
   $("overview").replaceChildren(...R.runSettings(run, true));
   updateClocks();
-  showActive(run);
+  if (terminal(run) && !$("active-section").hidden) {
+    const scroll = $("stream-scroll");
+    const { scrollHeight, scrollTop } = scroll;
+    const shouldFollow = followLatest && nearLatestEdge();
+    showActive(run);
+    settleStreamScroll(shouldFollow, scrollHeight, scrollTop);
+  }
   showReply(run);
   showArtifactBadge(run);
 }
 
 function setTab(tab, focus = false) {
+  if (activeTab === "stream" && tab !== "stream" && view && !followLatest && order === "desc") {
+    const { top, bottom } = $("stream-scroll").getBoundingClientRect();
+    for (const node of $("timeline").children) {
+      if (node.hidden) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom > top && rect.top < bottom) {
+        view.pendingDescScrollAnchor = { node, offset: rect.top - top };
+        break;
+      }
+    }
+  }
   activeTab = tab;
   for (const button of tabButtons) {
     const selected = button.dataset.tab === tab;
@@ -315,7 +342,19 @@ function setTab(tab, focus = false) {
     $(button.dataset.tab).hidden = !selected;
     if (selected && focus) button.focus({ preventScroll: true });
   }
-  if (tab === "stream" && followLatest) scrollToLatest();
+  if (tab === "stream") {
+    if (followLatest) scrollToLatest();
+    else {
+      const anchor = view?.pendingDescScrollAnchor;
+      if (order === "desc" && anchor) {
+        const scroll = $("stream-scroll");
+        scroll.scrollTop += anchor.node.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchor.offset;
+        adjustedScrollTop = scroll.scrollTop;
+        view.pendingDescScrollAnchor = null;
+      }
+      syncJumpButton();
+    }
+  }
   if (tab === "artifacts" && selectedRun()) updateMetrics(selectedRun());
 }
 
@@ -393,18 +432,55 @@ function scrollToLatest() {
   const scroll = $("stream-scroll");
   scroll.scrollTop = order === "desc" ? 0 : scroll.scrollHeight;
   followLatest = true;
-  $("jump-bottom").hidden = true;
+  unreadCount = 0;
+  adjustedScrollTop = null;
+  syncJumpButton();
 }
 
 function syncFollowLatest() {
   followLatest = nearLatestEdge();
-  $("jump-bottom").hidden = followLatest;
+  if (followLatest) unreadCount = 0;
+  syncJumpButton();
+}
+
+function syncJumpButton() {
+  const jump = $("jump-bottom");
+  const [arrow, label] = order === "asc" ? ["↓", "回到底部"] : ["↑", "回到顶部"];
+  jump.textContent = `${arrow} ${unreadCount ? unreadCount + " 条新动态 · " : ""}${label}`;
+  jump.dataset.unread = String(unreadCount > 0);
+  jump.hidden = followLatest;
+}
+
+function syncOrderUi() {
+  $("stream").dataset.order = order;
+  $("order-toggle").textContent = order === "asc" ? "正序" : "倒序";
+  syncJumpButton();
+}
+
+function settleStreamScroll(shouldFollow, previousHeight, previousTop) {
+  if (activeTab !== "stream") {
+    syncJumpButton();
+    return;
+  }
+  if (shouldFollow) {
+    scrollToLatest();
+  } else {
+    const scroll = $("stream-scroll");
+    // In reverse order, insertions and active-card height changes are above history.
+    if (order === "desc") scroll.scrollTop = previousTop + scroll.scrollHeight - previousHeight;
+    adjustedScrollTop = scroll.scrollTop;
+    followLatest = false;
+    syncJumpButton();
+  }
 }
 
 function setEventFilter(filter) {
   eventFilter = filter;
   if (view) {
-    for (const { node, category } of view.timeline) node.hidden = filter !== "all" && filter !== category;
+    for (const { node, category } of view.timeline) {
+      node.hidden = filter !== "all" && filter !== category;
+      if (node.hidden) node.classList.toggle("event-enter", false);
+    }
     showStreamNote();
     if (activeTab === "stream" && followLatest) scrollToLatest();
   }
@@ -412,13 +488,17 @@ function setEventFilter(filter) {
 }
 
 function applyEvents(run, page) {
+  const { events, generation } = page;
+  const isInitialLoad = !view.hydrated || page.has_more;
   const added = document.createDocumentFragment();
   const timelineView = view;
   const fileChanges = [];
-  const shouldFollow = activeTab === "stream" && nearLatestEdge();
+  const shouldFollow = activeTab === "stream" && followLatest && nearLatestEdge();
+  const { scrollHeight, scrollTop } = $("stream-scroll");
+  let newlyVisibleCount = 0;
   let metricsChanged = false;
   let eventFilesChanged = false;
-  for (const event of page.events) {
+  for (const event of events) {
     const key = JSON.stringify([view.turn, event.item_id]);
     switch (event.kind) {
       case "turn_started":
@@ -427,8 +507,10 @@ function applyEvents(run, page) {
         break;
       case "command_started":
         if ((!event.status || event.status === "in_progress") && !view.active.has(key)) {
-          const node = R.commandPreview(event, true);
-          view.active.set(key, { node, turn: view.turn });
+          const { node, clock } = R.renderActiveCommand(event);
+          let startedAt = Date.parse(event.started_at);
+          if (!Number.isFinite(startedAt)) startedAt = isInitialLoad ? null : Date.now();
+          view.active.set(key, { node, clock, startedAt, turn: view.turn });
           $("active-commands").append(node);
         }
         break;
@@ -453,7 +535,7 @@ function applyEvents(run, page) {
       case "turn_completed":
         if (view.turnMessage) {
           view.turnMessage.final = true;
-          view.turnMessage.label.textContent = "最终回复";
+          view.turnMessage.promote();
           view.latestFinal = view.turnMessage;
           view.turnMessage = null;
         }
@@ -479,7 +561,9 @@ function applyEvents(run, page) {
       view.messages.push(narration);
       view.turnMessage = view.latestMessage = narration;
       node = narration.node;
-    } else node = R.renderEvent(event);
+    } else node = R.renderEvent(event, {
+      loadCommandOutput: (ev) => fetchCommandOutput(run.run_id, ev, generation),
+    });
     if (category === "file") {
       for (const details of node.querySelectorAll("details")) {
         fileChanges.push(details);
@@ -489,6 +573,17 @@ function applyEvents(run, page) {
       }
     }
     node.hidden = eventFilter !== "all" && eventFilter !== category;
+    if (view.hydrated && !node.hidden) {
+      newlyVisibleCount++;
+      if (activeTab === "stream" && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+        node.classList.toggle("event-enter", true);
+        const clearEntrance = (event) => {
+          if (event.target === node) node.classList.toggle("event-enter", false);
+        };
+        node.addEventListener("animationend", clearEntrance);
+        node.addEventListener("animationcancel", clearEntrance);
+      }
+    }
     view.counts[category] = (view.counts[category] ?? 0) + 1;
     view.timeline.push({ node, category });
     if (order === "asc") added.append(node);
@@ -509,8 +604,9 @@ function applyEvents(run, page) {
   updateBudget(run);
   if (metricsChanged) updateMetrics(run);
   updateClocks();
-  if (shouldFollow) scrollToLatest();
-  else if (activeTab === "stream") syncFollowLatest();
+  if (!shouldFollow) unreadCount += newlyVisibleCount;
+  settleStreamScroll(shouldFollow, scrollHeight, scrollTop);
+  if (!page.has_more) view.hydrated = true;
   return eventFilesChanged;
 }
 
@@ -520,13 +616,16 @@ function cleanCursor() {
 
 function resetView(previousView) {
   view = { cursor: previousView?.cursor ?? cleanCursor(), active: new Map(), counts: {}, timeline: [], turn: 0, messages: [],
-    narrations: [], usage: {}, eventFiles: new Map(), fileChanges: [], streamError: "", incompleteTail: false,
+    narrations: [], usage: {}, eventFiles: new Map(), fileChanges: [], streamError: "", incompleteTail: false, hydrated: false,
     artifacts: previousView?.artifacts, artifactsError: previousView?.artifactsError ?? false,
     diffIndex: previousView?.diffIndex ?? null, diffPatchText: previousView?.diffPatchText ?? "" };
   for (const id of ["timeline", "active-commands", "reply-content", "reply-copy", "narrations-content"]) $(id).replaceChildren();
   for (const id of ["active-section", "stream-indicator", "reply-indicator", "narrations", "jump-bottom"]) $(id).hidden = true;
   $("narrations").open = false;
   followLatest = true;
+  unreadCount = 0;
+  adjustedScrollTop = null;
+  syncJumpButton();
   showEventFilters();
   showStreamNote();
 }
@@ -688,8 +787,20 @@ function scopeParams() {
 }
 
 function get(path, query, signal, extra = {}) {
+  if (transport) return transport.request({ method: "GET", path, query, signal, headers: extra });
   const url = query == null ? path : `${path}?${query}`;
   return fetch(url, { signal, cache: "no-store", headers: { "X-Sidecar-Token": token, ...extra } });
+}
+
+async function fetchCommandOutput(runId, event, generation) {
+  const query = scopeParams();
+  query.set("start_offset", event.start_offset);
+  query.set("end_offset", event.end_offset);
+  if (event.item_id != null) query.set("item_id", event.item_id);
+  if (generation != null) query.set("generation", generation);
+  const response = await get(`/api/runs/${encodeURIComponent(runId)}/output`, query);
+  if (!response.ok) throw new Error("Command output unavailable");
+  return response.json();
 }
 
 let gpuRequest = null;
@@ -766,11 +877,14 @@ async function triggerGpuProbe(hosts, reason) {
   gpuProbePending = true;
   updateGpuProbeIndicator();
   try {
-    const response = await fetch("/api/gpu/probe", {
-      method: "POST",
-      headers: { "X-Sidecar-Token": token, "Content-Type": "application/json" },
-      body: JSON.stringify(hosts ? { hosts, reason } : { reason }),
-    });
+    const body = hosts ? { hosts, reason } : { reason };
+    const response = transport
+      ? await transport.request({ method: "POST", path: "/api/gpu/probe", body })
+      : await fetch("/api/gpu/probe", {
+        method: "POST",
+        headers: { "X-Sidecar-Token": token, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
     if (!response.ok) throw new Error("GPU probe unavailable");
   } catch {
     gpuProbePending = false;
@@ -941,6 +1055,7 @@ async function pollDispatch() {
     dispatchList = R.renderDispatch(payload, selectDispatch, dispatchList?.archive.open);
     content.replaceChildren(dispatchList.root);
     $("dispatch-count").textContent = String(payload.active_count ?? 0);
+    $("dispatch-count").dataset.active = String(payload.active_count > 0);
     if (state.selection.kind === "dispatch") {
       const run = payload.runs.find((candidate) => R.dispatchKey(candidate) === state.selection.key);
       if (run) {
@@ -1127,7 +1242,7 @@ function schedulePoll() {
 }
 
 async function poll() {
-  if (listRequest || moreRequest) return;
+  if (!transportReady || listRequest || moreRequest) return;
   clearTimeout(timer);
   updateGpuAge();
   const controller = new AbortController();
@@ -1207,6 +1322,7 @@ function refresh(clear = false) {
     $("dispatch-content").replaceChildren();
     showDispatchSummary();
     $("dispatch-count").textContent = "0";
+    $("dispatch-count").dataset.active = "false";
     artifactRequest?.abort();
     moreRequest?.abort();
     artifactRequest = moreRequest = null;
@@ -1262,6 +1378,11 @@ function wireToggle(id, attribute, activate) {
   }
 }
 
+const scopes = $("scopes");
+for (const button of scopes.querySelectorAll("button")) {
+  button.setAttribute("aria-pressed", String(button.dataset.scope === scope));
+}
+if (transport?.hideCurrentScope) scopes.hidden = true;
 wireToggle("scopes", "scope", (value) => {
   if (scope === value) return;
   scope = value;
@@ -1390,7 +1511,7 @@ window.addEventListener("keydown", (event) => {
       || window.matchMedia?.("(width < 720px)").matches === false) return;
   const focused = document.activeElement;
   if (focused === $("run-search")) return;
-  const focusInDrawer = $("sidebar").contains(focused);
+  const focusInDrawer = $("sidebar").contains(focused) || $("infra-rail")?.contains(focused);
   drawerOpen = false;
   showSwitcher();
   if (focusInDrawer) $("switcher-bar").focus({ preventScroll: true });
@@ -1404,19 +1525,33 @@ $("live-banner").addEventListener("click", () => {
   }
 });
 $("order-toggle").addEventListener("click", () => {
+  const scroll = $("stream-scroll");
+  const previousTop = scroll.scrollTop;
   order = order === "asc" ? "desc" : "asc";
-  $("order-toggle").textContent = order === "asc" ? "正序" : "倒序";
-  $("jump-bottom").textContent = order === "desc" ? "回到顶部" : "回到底部";
+  try { localStorage.setItem(streamOrderKey, order); } catch {}
+  syncOrderUi();
   if (!view) return;
-  const ordered = view.timeline.map(({ node }) => node);
+  const ordered = view.timeline.map(({ node }) => {
+    node.classList.toggle("event-enter", false);
+    return node;
+  });
   if (order === "desc") ordered.reverse();
   $("timeline").replaceChildren(...ordered);
-  scrollToLatest();
+  if (followLatest) scrollToLatest();
+  else {
+    const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    scroll.scrollTop = Math.max(0, Math.min(maxScroll, maxScroll - previousTop));
+    adjustedScrollTop = scroll.scrollTop;
+  }
+  syncFollowLatest();
 });
-$("stream-scroll").addEventListener("scroll", () => {
-  if (activeTab === "stream") syncFollowLatest();
+$("stream-scroll").addEventListener("scroll", ({ target }) => {
+  const adjusted = target.scrollTop === adjustedScrollTop;
+  adjustedScrollTop = null;
+  if (activeTab === "stream" && !adjusted) syncFollowLatest();
 });
 $("jump-bottom").addEventListener("click", scrollToLatest);
+syncOrderUi();
 document.addEventListener("visibilitychange", () => refresh());
 
 function object(value) {
@@ -1445,18 +1580,39 @@ function syncThemeScheme() {
   root.dataset.theme = lum < 0.5 ? "dark" : "light";
 }
 
+function applyCssVariables(cssVariables) {
+  let url;
+  try { url = new URL("/static/style.css", boot).href; } catch {}
+  for (const sheet of Array.from(document.styleSheets)) {
+    if (sheet.href != null && sheet.href !== url) continue;
+    let rule;
+    try {
+      rule = Array.from(sheet.cssRules).find(({ selectorText }) => selectorText === "html:root");
+    } catch { continue; }
+    if (!rule) continue;
+    for (const [name, value] of Object.entries(cssVariables)) {
+      if (/^--[\w-]+$/.test(name) && typeof value === "string") rule.style.setProperty(name, value);
+    }
+    syncThemeScheme();
+    return true;
+  }
+  return false;
+}
+
+window.CodexMonitorHost = {
+  applyTheme({ theme, cssVariables }) {
+    const explicitTheme = theme === "light" || theme === "dark";
+    if (explicitTheme) document.documentElement.dataset.theme = theme;
+    if (object(cssVariables) && applyCssVariables(cssVariables)) return;
+    if (!explicitTheme) syncThemeScheme();
+  },
+};
+
 window.addEventListener("message", (event) => {
   if (event.source !== window.parent || !object(event.data) || !object(event.data.payload)) return;
   const { type, payload } = event.data;
   if (type === "theme-change" && object(payload.cssVariables)) {
-    const url = new URL("/static/style.css", window.location.href).href;
-    const sheet = Array.from(document.styleSheets).find(({ href }) => href === url);
-    const rule = Array.from(sheet?.cssRules ?? []).find(({ selectorText }) => selectorText === "html:root");
-    if (!rule) return;
-    for (const [name, value] of Object.entries(payload.cssVariables)) {
-      if (/^--[\w-]+$/.test(name) && typeof value === "string") rule.style.setProperty(name, value);
-    }
-    syncThemeScheme();
+    applyCssVariables(payload.cssVariables);
   }
   if (type === "workspace-change" && Array.isArray(payload.workspaceUris)
       && payload.workspaceUris.every((uri) => typeof uri === "string")) {
@@ -1468,8 +1624,29 @@ window.addEventListener("message", (event) => {
   }
 });
 
-syncThemeScheme();
+const initialTheme = transport?.getInitialTheme?.();
+if (initialTheme) window.CodexMonitorHost.applyTheme(initialTheme);
+else syncThemeScheme();
+const fullscreen = window.matchMedia?.("(width >= 1240px)");
+const automaticInfraPanels = new Set([$("gpu-panel"), $("dispatch-panel")]);
+for (const panel of automaticInfraPanels) {
+  // Native summary activation dispatches a click for both pointer and keyboard input.
+  panel.children[0].addEventListener("click", (event) => {
+    if (event.isTrusted && !event.defaultPrevented) automaticInfraPanels.delete(panel);
+  });
+}
+function syncInfraPanels({ matches }) {
+  for (const panel of automaticInfraPanels) panel.open = matches;
+}
+if (fullscreen) {
+  syncInfraPanels(fullscreen);
+  fullscreen.addEventListener?.("change", syncInfraPanels);
+}
 setInterval(updateClocks, 1000);
 setInterval(updateGpuAge, 15000);
 setInterval(tickDispatch, 30000);
-poll();
+if (transportReady) poll();
+else transport.ready.then(() => {
+  transportReady = true;
+  poll();
+}, () => setStatus("error", "连接失败"));

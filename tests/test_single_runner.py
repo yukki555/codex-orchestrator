@@ -164,6 +164,14 @@ class TransportTests(CodexTestCase):
 
 
 class SingleRunnerTests(CodexTestCase):
+    def test_directory_aliases_match_dir(self):
+        directory = str(self.corpus)
+        expected = single_runner.parse_args(["consult", "--dir", directory])
+        self.assertEqual(expected.dir, directory)
+        for alias in ("--cwd", "--cd"):
+            with self.subTest(alias=alias):
+                self.assertEqual(single_runner.parse_args(["consult", alias, directory]), expected)
+
     def test_durable_terminal_receipts_survive_temporary_run_cleanup(self):
         temporary_runs = self.temp / "temporary-runs"
         self.out = temporary_runs / "output"
@@ -404,9 +412,9 @@ class SingleRunnerTests(CodexTestCase):
     def test_run_codex_read_only_structured_modes(self):
         image = self._image()
         for mode, schema_name, max_cmds in (
-            ("research", "research", 18),
-            ("critique", "critique", 16),
-            ("analyze", "analysis", 18),
+            ("research", "research", 24),
+            ("critique", "critique", 24),
+            ("analyze", "analysis", 24),
         ):
             with self.subTest(mode=mode):
                 self.out = self.temp / mode
@@ -641,18 +649,18 @@ class SingleRunnerTests(CodexTestCase):
 
                 self.out = resume_dir
                 args = ("resume", "--id", thread_id, "--dir", str(self.corpus), "--sandbox", "workspace-write",
-                        "--speed", "ultrafast", "--prompt", "Continue.")
+                        "--speed", "fast", "--prompt", "Continue.")
                 result = (self._run_single(*args, runs_dir=runs) if name == "deep"
                           else self._run_wrapper("run_codex.sh", *args))
                 summary = self._read_json(self.out / "summary.json")
                 self.assertEqual((summary["model"], summary["speed"], summary["add_dirs"]),
-                                 ("gpt-6.2-sol", "ultrafast", [str(writable)]))
+                                 ("gpt-6.2-sol", "fast", [str(writable)]))
                 self.assertEqual(summary["provenance"]["model"], {"source": "routed_flag", "value": "gpt-6.2-sol"})
                 self.assertEqual(summary["prior_session"]["summary_json"], str(prior))
                 self.assertNotIn("downgrading speed", result.stderr)
                 argv = self._read_json(self.out / "codex-argv.json")
                 self.assertIn(thread_id, argv)
-                self.assertIn('service_tier="ultrafast"', argv)
+                self.assertIn('service_tier="fast"', argv)
                 self.assertIn(f"sandbox_workspace_write.writable_roots={json.dumps([str(self.corpus), str(writable)])}",
                               argv)
 
@@ -746,7 +754,7 @@ class SingleRunnerTests(CodexTestCase):
         summary = self._read_json(self.out / "summary.json")
         argv = self._read_json(self.out / "codex-argv.json")
         prompt = (self.out / "review_prompt.md").read_text()
-        self.assertEqual((summary["review_engine"], summary["max_cmds"]), ("read-only-exec", 16))
+        self.assertEqual((summary["review_engine"], summary["max_cmds"]), ("read-only-exec", 24))
         self.assertIn("--skip-git-repo-check", argv)
         self.assertIn("notes.md", prompt)
         self.assertNotIn("git diff", prompt)

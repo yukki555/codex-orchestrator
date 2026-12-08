@@ -50,7 +50,7 @@ Prefer `Model="flash"` to launch immutable Manager-authored specs and compress n
    * **Repair Strategy (`<= 2` rounds)**:
      * Never auto-retry writes on `paused_quota`; report immediately for model switch or user decision.
      * If tests fail and prior `tokens.uncached_input < 500,000` with a non-timeout status, call `run_codex.sh resume --dir <dir> --id <thread_id> --sandbox workspace-write --structured --stdout-mode facts --prompt "..."`. Resume inherits the prior model and effort unless explicitly overridden.
-     * Otherwise spawn a fresh lightweight `run_codex.sh implement --effort medium --speed ultrafast` focused on remaining fixes.
+     * Otherwise spawn a fresh lightweight `run_codex.sh implement --effort medium --speed fast` focused on remaining fixes.
    * **Read-only modes**: confirm `structured_valid == true` (when validation requested) and spot-check at least two available cited `file:line` or `source_id` locations.
 4. **Normalize Evidence for the Manager (Communication Charter v3.2)**:
    * Return verified facts in self-contained sentences with exact paths, cited symbols, real commands and exit codes. Include artifact pointers (`summary.json`, `last_message.md`, `verification.json`, `parallel-summary.json`, patches), useful wrapper status, and explicit blockers or unverified items. Strip Codex working shorthand, internal codes, and telegraphic fragments from all findings.

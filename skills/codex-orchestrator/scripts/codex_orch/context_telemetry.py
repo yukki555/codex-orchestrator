@@ -157,7 +157,47 @@ _RSYNC_REMOTE_PATH = re.compile(r"^(?:[^/@:\s]+@)?(?:[\w.-]+|\[[0-9a-fA-F:]+\]):
 _RSYNC_SSH = re.compile(r"(?:^|[ /])ssh(?:\s|$)")
 
 
+_SHELL_QUOTED_WORD = r"""(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*")"""
+_HEREDOC_TOKEN = re.compile(
+    rf"""{_SHELL_QUOTED_WORD}|\\[\s\S]|(?<![^\s;&|()<>])\#[^\n]*"""
+    rf"""|<<(?:(?P<strip_tabs>-)|(?!-))[ \t]*(?!\#)"""
+    rf"""(?P<delimiter>(?:{_SHELL_QUOTED_WORD}|\\[^\n]|[^ \t\r\n;&|()<>'"\\])+)"""
+    r"""|<+|\n"""
+)
+
+
+def _without_heredoc_bodies(cmd: str) -> str:
+    if "<<" not in cmd:
+        return cmd
+
+    parts = []
+    pending = []
+    start = position = 0
+    while match := _HEREDOC_TOKEN.search(cmd, position):
+        position = match.end()
+        if match["delimiter"] is not None:
+            delimiter, = shlex.split(match["delimiter"])
+            pending.append((delimiter, match["strip_tabs"] is not None))
+        elif match[0] == "\n" and pending:
+            # Keep the command line and consume its bodies in redirection order.
+            parts.append(cmd[start:position])
+            for delimiter, strip_tabs in pending:
+                while position < len(cmd):
+                    end = cmd.find("\n", position)
+                    if end == -1:
+                        end = len(cmd)
+                    line = cmd[position:end]
+                    position = min(end + 1, len(cmd))
+                    if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                        break
+            start = position
+            pending.clear()
+    parts.append(cmd[start:])
+    return "".join(parts)
+
+
 def _shell_segments(cmd: str) -> Iterator[list[str]]:
+    cmd = _without_heredoc_bodies(cmd)
     lexer = shlex.shlex(cmd, posix=True, punctuation_chars=_SHELL_SEPARATORS)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
@@ -212,19 +252,29 @@ def _is_remote_segment(words: list[str]) -> bool:
                 index += 1  # Duration
             continue
 
-        if head in ("pai_ctl.py", "pai_dlc_adapter.py", "remote_dispatch.sh"):
-            return True
-        if head in ("codex-orch", "co"):
-            return words[index:index + 1] == ["dispatch"]
-        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", head) or head in ("sh", "bash", "zsh"):
+        python = re.fullmatch(r"python(?:3(?:\.\d+)?)?", head)
+        if python or head in ("sh", "bash", "zsh"):
             while words[index:index + 1] and words[index] in ("-B", "-u", "-I", "-s", "-S", "-E",
                                                               "-O", "-OO", "-x", "-e", "-ex"):
                 index += 1
             if words[index:index + 1] == ["--"]:
                 index += 1
-            return index < len(words) and os.path.basename(words[index]) in (
-                ("pai_ctl.py", "pai_dlc_adapter.py") if head.startswith("python") else ("remote_dispatch.sh",)
-            )
+            scripts = ("pai_ctl.py", "pai_dlc_adapter.py") if python else ("remote_dispatch.sh",)
+            if index >= len(words) or os.path.basename(words[index]) not in scripts:
+                return False
+            head = os.path.basename(words[index])
+            index += 1
+
+        if head in ("pai_ctl.py", "pai_dlc_adapter.py"):
+            return not {"--help", "-h"}.intersection(words[index:])
+        if head in ("codex-orch", "co"):
+            if words[index:index + 1] != ["dispatch"]:
+                return False
+            index += 1
+        if head in ("codex-orch", "co", "remote_dispatch.sh"):
+            args = words[index:]
+            return (bool(args) and args[0] not in ("validate", "status", "ps", "receipt")
+                    and not {"--help", "-h"}.intersection(args))
         if head in ("ssh", "scp", "sbatch", "squeue", "ossutil", "hz_dlc", "dlc", "srun", "scancel"):
             return True
         if head == "rsync":

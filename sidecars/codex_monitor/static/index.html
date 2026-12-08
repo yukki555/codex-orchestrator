@@ -81,25 +81,6 @@
           </label>
         </div>
         <div class="runs-scroll">
-          <div id="infra-stack" class="infra-stack">
-            <details id="gpu-panel" class="infra-panel gpu-panel">
-              <summary class="infra-summary">
-                <span class="infra-title">GPU 算力</span>
-                <span id="gpu-summary" class="gpu-summary"></span>
-                <span id="gpu-age" class="gpu-age"></span>
-                <button id="gpu-probe-btn" class="icon-button gpu-probe-btn" type="button" aria-label="探测集群算力" title="探测集群算力"></button>
-              </summary>
-              <div id="gpu-content" class="gpu-content"></div>
-            </details>
-            <details id="dispatch-panel" class="infra-panel dispatch-panel">
-              <summary class="infra-summary">
-                <span class="infra-title">Dispatch</span>
-                <span id="dispatch-summary" class="dispatch-summary" role="status">读取中</span>
-                <span id="dispatch-count" class="pill">0</span>
-              </summary>
-              <div id="dispatch-content" class="dispatch-content"></div>
-            </details>
-          </div>
           <section id="runs" aria-label="匹配任务"></section>
           <button id="load-more" class="load-more" type="button" hidden>加载更多</button>
         </div>
@@ -119,20 +100,22 @@
           <button id="tab-reply" type="button" role="tab" data-tab="reply" aria-controls="reply" aria-selected="false" tabindex="-1">回复<span id="reply-indicator" class="status-dot" aria-label="有回复" hidden></span></button>
           <button id="tab-artifacts" type="button" role="tab" data-tab="artifacts" aria-controls="artifacts" aria-selected="false" tabindex="-1">变更与验证<span id="artifacts-indicator" class="pill" hidden></span></button>
         </div>
-        <section id="stream" class="tab-panel stream-panel" role="tabpanel" aria-labelledby="tab-stream">
-          <section id="active-section" aria-labelledby="active-heading" hidden>
-            <h3 id="active-heading">执行中的命令 <span id="active-count" class="pill"></span></h3>
-            <div id="active-commands"></div>
-          </section>
+        <section id="stream" class="tab-panel stream-panel" data-order="asc" role="tabpanel" aria-labelledby="tab-stream">
           <div class="stream-toolbar">
             <div id="event-filters" class="event-filters" role="group" aria-label="事件类型"></div>
-            <button id="order-toggle" class="quiet-button" type="button">倒序</button>
+            <button id="order-toggle" class="quiet-button" type="button">正序</button>
           </div>
-          <div id="stream-scroll" class="stream-scroll" tabindex="0">
-            <p id="stream-note" class="empty-state" role="status"></p>
-            <div id="timeline"></div>
+          <div class="stream-stage">
+            <div id="stream-scroll" class="stream-scroll" tabindex="0">
+              <p id="stream-note" class="empty-state" role="status"></p>
+              <div id="timeline"></div>
+              <section id="active-section" class="active-section" aria-labelledby="active-heading" hidden>
+                <h3 id="active-heading">执行中 <span id="active-count" class="pill"></span></h3>
+                <div id="active-commands"></div>
+              </section>
+            </div>
+            <button id="jump-bottom" class="jump-bottom" type="button" data-unread="false" hidden>↓ 回到底部</button>
           </div>
-          <button id="jump-bottom" class="jump-bottom" type="button" hidden>回到顶部</button>
         </section>
         <section id="reply" class="tab-panel scroll-panel" role="tabpanel" aria-labelledby="tab-reply" hidden>
           <div class="reply-toolbar">
@@ -164,6 +147,27 @@
         <section id="dispatch-paths" class="tab-panel scroll-panel dispatch-tab-panel" role="tabpanel" aria-labelledby="dispatch-tab-paths" tabindex="0" hidden></section>
       </div>
       <p id="detail-empty" class="empty-state detail-empty">选择任务查看详情</p>
+      <aside id="infra-rail" class="infra-rail" aria-label="集群与调度">
+        <div id="infra-stack" class="infra-stack">
+          <details id="gpu-panel" class="infra-panel gpu-panel">
+            <summary class="infra-summary">
+              <span class="infra-title">GPU 算力</span>
+              <span id="gpu-summary" class="gpu-summary"></span>
+              <span id="gpu-age" class="gpu-age"></span>
+              <button id="gpu-probe-btn" class="icon-button gpu-probe-btn" type="button" aria-label="探测集群算力" title="探测集群算力"></button>
+            </summary>
+            <div id="gpu-content" class="gpu-content"></div>
+          </details>
+          <details id="dispatch-panel" class="infra-panel dispatch-panel">
+            <summary class="infra-summary">
+              <span class="infra-title">Dispatch</span>
+              <span id="dispatch-summary" class="dispatch-summary" role="status">读取中</span>
+              <span id="dispatch-count" class="pill" data-active="false">0</span>
+            </summary>
+            <div id="dispatch-content" class="dispatch-content"></div>
+          </details>
+        </div>
+      </aside>
     </main>
   </div>
 </body>

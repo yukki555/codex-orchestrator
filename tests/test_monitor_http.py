@@ -146,7 +146,7 @@ class Element {
   }
 }
 
-function boot(href, state, beforeFetch = async () => {}, computedBackground, localStorage) {
+function boot(href, state, beforeFetch = async () => {}, computedBackground, localStorage, matchMedia) {
   const ids = new Map();
   const themeVariables = new Map();
   const documentListeners = {};
@@ -193,23 +193,26 @@ function boot(href, state, beforeFetch = async () => {}, computedBackground, loc
   };
   const listeners = {};
   const window = {
-    location: { href }, parent: {},
+    location: { href }, parent: {}, matchMedia,
     addEventListener(type, listener) { listeners[type] = listener; },
     dispatch(type, event) { return listeners[type]?.(event); },
   };
   const requests = [];
   const clipboard = [];
   const timeouts = new Map();
+  const intervals = new Map();
+  let clockTime;
   let nextTimeout = 0;
   const context = vm.createContext({
     window, document, history, localStorage, URL, URLSearchParams, AbortController,
+    Date: class extends Date { static now() { return clockTime ?? Date.now(); } },
     navigator: { clipboard: { async writeText(text) { clipboard.push(text); } } },
     setTimeout(callback, delay) {
       const id = ++nextTimeout;
       timeouts.set(id, { callback, delay });
       return id;
     },
-    setInterval() {},
+    setInterval(callback, delay) { intervals.set(delay, callback); },
     clearTimeout(id) { timeouts.delete(id); },
     async fetch(path, { headers, signal, method = "GET", body: requestBody }) {
       await beforeFetch(path, signal);
@@ -235,6 +238,7 @@ function boot(href, state, beforeFetch = async () => {}, computedBackground, loc
     return timer.callback();
   }
   return { ids, history, window, document, navigator: context.navigator, requests, clipboard, themeVariables, runTimeout,
+    runInterval(delay, now) { clockTime = now; intervals.get(delay)(); },
     poll: vm.runInContext("poll", context), tickDispatch: vm.runInContext("tickDispatch", context) };
 }
 function monitorUrl() {
@@ -1165,6 +1169,7 @@ run(async () => {
   assert.equal(gpuPanel.open, false);
   assert.equal(dispatchPanel.open, false);
   assert.equal(ids.get("dispatch-count").textContent, "1");
+  assert.equal(ids.get("dispatch-count").dataset.active, "true");
   assert.equal(ids.get("gpu-summary").title, "已探测 4/5 节点 · 可达 3");
   assert.match(ids.get("gpu-summary").textContent, /PPU 50\/64.*GPU 2\/12/);
   assert.equal(ids.get("gpu-age").textContent, "刚刚");
@@ -1229,6 +1234,7 @@ run(async () => {
   for (const path of ["/api/gpu", "/api/dispatch"]) assert.equal(requestHistory(path).at(-1).status, 200);
   assert.equal(dispatchPanel.open, true);
   assert.equal(ids.get("dispatch-count").textContent, "0");
+  assert.equal(ids.get("dispatch-count").dataset.active, "false");
   assert.equal(nodes(gpu, "details", "gpu-collapsed")[0], drawer);
   assert.equal(drawer.open, true);
   assert.equal(hosts(drawer)[1], compute);
@@ -1820,6 +1826,10 @@ run(async () => {
         self.assertRegex(hover, r"\.event-command-shell:hover > \.copy \{ opacity: 1;")
         self.assertRegex(rest, r"\.event-command-shell > \.copy \{[^}]*opacity: 1;")
         self.assertRegex(rest, r"\.event-command-shell:focus-within > \.copy \{ opacity: 1;")
+        self.assertRegex(rest, r"\.event-command > summary \{[^}]*padding-inline-end: 62px;")
+        self.assertRegex(hover, r"\.event-command > summary \{ padding-inline-end: 10px;")
+        self.assertRegex(hover, r"\.event-command-shell:is\(:hover, :focus-within\) > \.event-command > summary "
+                                r"\.size \{ opacity: 0;")
         self.assertRegex(rest, r"--cm-focus-ring: color-mix\(in srgb, var\(--cm-accent\) 62%, var\(--cm-fg\)\);")
         self.assertRegex(rest, r":focus-visible \{\s*outline: 2px solid var\(--cm-focus-ring\);\s*outline-offset: 1px;")
         self.assertRegex(rest, r":focus-visible \{\s*outline-offset: -2px;")
@@ -1841,6 +1851,7 @@ run(async () => {
     ["#f7f7f8", "color(srgb 0.968627 0.968627 0.972549)"],
     ["#181a1f", "rgb(24, 26, 31)"],
     ["transparent", "rgba(255, 255, 255, 0)"],
+    ["unparseable", "currentColor"],
   ]);
   const page = boot(
     monitorUrl(), undefined, undefined, (variables, dataset) => {
@@ -1890,6 +1901,10 @@ run(async () => {
   button(page, "palette-menu", "palette", "linear").click();
   assert.equal(root.dataset.theme, "dark");
   assert.equal(root.dataset.palette, "linear");
+  window.CodexMonitorHost.applyTheme({ theme: "light", cssVariables: { "--background": "transparent" } });
+  assert.equal(root.dataset.theme, "light");
+  window.CodexMonitorHost.applyTheme({ theme: "dark", cssVariables: { "--background": "unparseable" } });
+  assert.equal(root.dataset.theme, "dark");
   await settle();
 });
 """)
@@ -2114,6 +2129,123 @@ run(async () => {
 });
 """)
 
+    def test_infrastructure_rail_is_independent_and_opens_on_fullscreen_boot(self):
+        self.add_run(1)
+        self.run_node_monitor(r"""
+run(async () => {
+  for (const width of [420, 900, 1240]) {
+    const matchMedia = (query) => ({
+      matches: (query === "(width >= 1240px)" && width >= 1240) ||
+        (query === "(width < 720px)" && width < 720),
+    });
+    const { ids, window, document } = boot(monitorUrl(), undefined, undefined, undefined, undefined, matchMedia);
+    const rail = ids.get("infra-rail");
+    const [stack] = rail.children;
+    const gpu = ids.get("gpu-panel");
+    const dispatch = ids.get("dispatch-panel");
+    assert.ok(ids.get("workspace").querySelectorAll("aside").includes(rail));
+    assert.equal(rail.attributes["aria-label"], "集群与调度");
+    assert.equal(ids.get("workspace").children.at(-1), rail);
+    assert.equal(stack, ids.get("infra-stack"));
+    assert.deepEqual(stack.children, [gpu, dispatch]);
+    assert.equal(ids.get("sidebar").contains(rail), false);
+    assert.equal(gpu.open, width >= 1240);
+    assert.equal(dispatch.open, width >= 1240);
+    await settle();
+    if (width === 420) {
+      const switcher = ids.get("switcher-bar");
+      switcher.click();
+      const summary = gpu.querySelectorAll("summary")[0];
+      summary.focus();
+      let prevented = false;
+      window.dispatch("keydown", { key: "Escape", preventDefault() { prevented = true; } });
+      assert.equal(prevented, true);
+      assert.equal(switcher.attributes["aria-expanded"], "false");
+      assert.equal(ids.get("sidebar").dataset.open, "false");
+      assert.equal(document.activeElement, switcher);
+    }
+  }
+});
+""")
+
+    def test_infrastructure_panels_follow_fullscreen_until_manually_toggled(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  let onChange;
+  const fullscreen = {
+    matches: true,
+    addEventListener(type, listener) {
+      assert.equal(type, "change");
+      onChange = listener;
+    },
+  };
+  const matchMedia = (query) => query === "(width >= 1240px)" ? fullscreen : { matches: false };
+  const { ids } = boot(monitorUrl(), undefined, undefined, undefined, undefined, matchMedia);
+  const gpu = ids.get("gpu-panel");
+  const dispatch = ids.get("dispatch-panel");
+  const assertPanels = (gpuOpen, dispatchOpen) => {
+    assert.equal(gpu.open, gpuOpen);
+    assert.equal(dispatch.open, dispatchOpen);
+  };
+  const resize = async (matches) => {
+    fullscreen.matches = matches;
+    onChange({ matches });
+    await settle();
+  };
+  const activate = (panel) => {
+    panel.children[0].dispatch("click", { isTrusted: true });
+    panel.open = !panel.open; // The fake DOM does not implement the summary's default action.
+  };
+
+  assertPanels(true, true);
+  await resize(false);
+  assertPanels(false, false);
+  dispatch.children[0].dispatch("click", { isTrusted: false });
+  dispatch.open = true;
+  await settle();
+  await resize(true);
+  assertPanels(true, true);
+  await resize(false);
+  assertPanels(false, false);
+
+  activate(gpu);
+  await resize(true);
+  assertPanels(true, true);
+  await resize(false);
+  assertPanels(true, false);
+  await resize(true);
+  activate(dispatch);
+  assertPanels(true, false);
+  await resize(false);
+  await resize(true);
+  assertPanels(true, false);
+});
+""")
+
+    def test_stylesheet_adapts_the_workspace_and_detail_pane_independently(self):
+        _, body = self.get("/static/style.css", token=None)
+        css = body.decode()
+        self.assertRegex(css, r"\.detail-pane\s*\{[^}]*container-type: inline-size;[^}]*container-name: detail;")
+
+        def rules(header):
+            return re.search(rf"^{re.escape(header)} \{{\n(.*?)^\}}", css, re.M | re.S).group(1)
+
+        fullscreen = rules("@media (width >= 1240px)")
+        self.assertIn("clamp(296px, 22vw, 356px) minmax(0, 1fr) clamp(328px, 24vw, 400px)", fullscreen)
+        self.assertIn('> .infra-rail { grid-column: 2; }', fullscreen)
+        medium = rules("@media (width >= 720px) and (width < 1240px)")
+        self.assertIn("max-height: 44vh;", medium)
+        self.assertIn('> .infra-rail { display: none; }', medium)
+        narrow = rules("@media (width < 720px)")
+        self.assertIn('.sidebar[data-open="true"] ~ :is(.detail-pane, .detail-empty)', narrow)
+        self.assertIn('.sidebar[data-open="false"] ~ .infra-rail { display: none; }', narrow)
+        self.assertIn(".metrics-grid", rules("@container detail (min-width: 740px)"))
+        self.assertIn(".dispatch-task-summary", rules("@container detail (max-width: 560px)"))
+        self.assertIn(".event-command-shell > .copy { padding-inline: 5px; }",
+                      rules("@container detail (max-width: 520px)"))
+        self.assertIn(".dispatch-fields", rules("@container detail (width < 480px)"))
+        self.assertIn(".metrics-grid", rules("@container detail (width < 360px)"))
+
     def test_shipped_monitor_sidebar_collapse_persists_independently_of_drawer(self):
         self.add_run(1)
         self.run_node_monitor(r"""
@@ -2195,6 +2327,8 @@ run(async () => {
             item("item.completed", "command_execution", id="c2", command="sleep 20", exit_code=0),
             item("item.completed", "error", id="e2", message="Another error"),
             item("item.completed", "reasoning", id="r2", summary=[{"text": "Follow-up reasoning"}]),
+            item("item.completed", "agent_message", id="m1", text="\n".join(f"Update {n}" for n in range(8))),
+            {"type": "turn.completed"},
         ])
 
         def append_event():
@@ -2203,7 +2337,10 @@ run(async () => {
 
         self.run_node_monitor(r"""
 run(async () => {
-  const page = boot(monitorUrl());
+  const stored = new Map();
+  const localStorage = { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+  const load = () => boot(monitorUrl(), undefined, undefined, undefined, localStorage);
+  const page = load();
   await settle();
   const { ids } = page;
   const timeline = ids.get("timeline");
@@ -2214,14 +2351,22 @@ run(async () => {
   });
   const order = ids.get("order-toggle");
   const jump = ids.get("jump-bottom");
-  assert.equal(order.textContent, "倒序");
-  assert.equal(jump.textContent, "回到顶部");
+  const stream = ids.get("stream");
+  const scroll = ids.get("stream-scroll");
+  const activeSection = ids.get("active-section");
+  assert.equal(stream.dataset.order, "asc");
+  assert.equal(stream.children[0].className, "stream-toolbar");
+  assert.deepEqual(scroll.children, [ids.get("stream-note"), timeline, activeSection]);
+  assert.equal(jump.parentNode, scroll.parentNode);
+  assert.equal(order.textContent, "正序");
+  assert.equal(jump.textContent, "↓ 回到底部");
   assert.equal(jump.hidden, true);
-  assert.deepEqual(types(), ["event-error", "event-file", "event-command", "event-reasoning"]);
-  const fileChange = visible()[1].querySelectorAll("li")[0];
+  assert.deepEqual(types(), ["event-reasoning", "event-command", "event-file", "event-error"]);
+  assert.equal(visible().some((node) => node.classList.contains("event-enter")), false);
+  const fileChange = visible()[2].querySelectorAll("li")[0];
   assert.equal(fileChange.textContent, "updatea.py");
   assert.equal(fileChange.querySelectorAll("span")[0].dataset.tone, "live");
-  const shell = visible()[2];
+  const shell = visible()[1];
   assert.deepEqual(shell.children.map((node) => node.tag), ["details", "button"]);
   const [command] = shell.children;
   assert.equal(command.querySelectorAll("summary")[0].querySelectorAll("button").length, 0);
@@ -2230,9 +2375,17 @@ run(async () => {
   command.open = true;
   assert.equal(command.querySelectorAll("pre")[0].textContent, '/bin/zsh -lc "echo hi"');
   assert.equal(command.querySelectorAll("pre")[1].textContent, "hi\n");
-  assert.match(visible()[3].querySelectorAll("summary")[0].textContent, /思考摘要 · Plan approach/);
-  assert.match(visible()[3].querySelectorAll("p")[0].textContent, /Extra reasoning/);
-  assert.match(ids.get("active-commands").textContent, /sleep 20/);
+  assert.match(visible()[0].querySelectorAll("summary")[0].textContent, /思考摘要 · Plan approach/);
+  assert.match(visible()[0].querySelectorAll("p")[0].textContent, /Extra reasoning/);
+  assert.equal(visible()[3].children[0].querySelectorAll("button")[0].textContent, "复制");
+  assert.equal(visible()[3].querySelectorAll("pre")[0].textContent, "Example error");
+  assert.equal(activeSection.hidden, false);
+  const [active] = ids.get("active-commands").children;
+  assert.equal(active.tag, "details");
+  assert.equal(active.className, "active-cmd");
+  assert.match(active.children[0].textContent, /\$sleep 20运行中$/);
+  active.open = true;
+  assert.equal(active.querySelectorAll("pre")[0].textContent, "/bin/bash -c 'sleep 20'");
   assert.equal(ids.get("stream-indicator").textContent, "1");
 
   const before = page.requests.length;
@@ -2251,51 +2404,192 @@ run(async () => {
     await page.poll();
     await settle();
   }
-  const scroll = ids.get("stream-scroll");
   scroll.scrollHeight = 600;
   scroll.clientHeight = 100;
-  scroll.scrollTop = 48;
+  scroll.scrollTop = 452;
   scroll.dispatch("scroll");
   assert.equal(jump.hidden, true);
   await appendEvent();
-  assert.deepEqual(types(), ["event-command", "event-error", "event-file", "event-command", "event-reasoning"]);
-  assert.match(timeline.children[0].textContent, /sleep 20/);
-  assert.equal(scroll.scrollTop, 0);
+  assert.match(timeline.children.at(-1).textContent, /sleep 20/);
+  assert.equal(timeline.children.at(-1).classList.contains("event-enter"), true);
+  timeline.children.at(-1).dispatch("animationend");
+  assert.equal(timeline.children.at(-1).classList.contains("event-enter"), false);
+  assert.equal(scroll.scrollTop, 600);
   assert.equal(jump.hidden, true);
-  assert.equal(ids.get("active-section").hidden, true);
+  assert.equal(activeSection.hidden, true);
 
   scroll.scrollTop = 70;
   scroll.dispatch("scroll");
   assert.equal(jump.hidden, false);
-  assert.equal(jump.textContent, "回到顶部");
+  assert.equal(jump.textContent, "↓ 回到底部");
   await appendEvent();
-  assert.match(timeline.children[0].textContent, /Another error/);
+  assert.match(timeline.children.at(-1).textContent, /Another error/);
   assert.equal(scroll.scrollTop, 70);
-  assert.equal(jump.hidden, false);
-  jump.click();
-  assert.equal(scroll.scrollTop, 0);
+  assert.equal(jump.textContent, "↓ 1 条新动态 · 回到底部");
+  assert.equal(jump.dataset.unread, "true");
+  scroll.scrollTop = 500;
+  scroll.dispatch("scroll");
   assert.equal(jump.hidden, true);
+  assert.equal(jump.dataset.unread, "false");
+
+  button(page, "event-filters", "filter", "command").click();
+  scroll.scrollTop = 70;
+  scroll.dispatch("scroll");
+  await appendEvent();
+  assert.match(timeline.children.at(-1).textContent, /Follow-up reasoning/);
+  assert.equal(timeline.children.at(-1).hidden, true);
+  assert.equal(timeline.children.at(-1).classList.contains("event-enter"), false);
+  assert.equal(jump.textContent, "↓ 回到底部");
+  button(page, "event-filters", "filter", "all").click();
 
   const beforeToggle = page.requests.length;
   order.click();
   assert.equal(page.requests.length, beforeToggle);
-  assert.equal(order.textContent, "正序");
-  assert.deepEqual(types(), ["event-reasoning", "event-command", "event-file", "event-error", "event-command", "event-error"]);
-  assert.equal(visible()[1].children[0], command);
+  assert.equal(order.textContent, "倒序");
+  assert.equal(stream.dataset.order, "desc");
+  assert.equal(stored.get("codexMonitor.streamOrder"), "desc");
+  assert.equal(visible().at(-2).children[0], command);
   assert.equal(command.open, true);
-  assert.equal(jump.textContent, "回到底部");
-  assert.equal(scroll.scrollTop, 600);
-  assert.equal(jump.hidden, true);
-  scroll.scrollTop = 70;
-  scroll.dispatch("scroll");
+  assert.equal(jump.textContent, "↑ 回到顶部");
+  assert.equal(scroll.scrollTop, 430);
   assert.equal(jump.hidden, false);
+  const prepend = timeline.prepend.bind(timeline);
+  timeline.prepend = (fragment) => {
+    scroll.scrollHeight += fragment.children.filter((node) => !node.hidden).length * 72;
+    prepend(fragment);
+  };
+
   await appendEvent();
-  assert.match(timeline.children.at(-1).textContent, /Follow-up reasoning/);
-  assert.equal(scroll.scrollTop, 70);
-  assert.equal(jump.hidden, false);
+  assert.equal(scroll.scrollTop, 502);
+  assert.equal(jump.textContent, "↑ 1 条新动态 · 回到顶部");
+  assert.equal(jump.dataset.unread, "true");
+  const narration = timeline.children[0];
+  const [heading, body, expand] = narration.children;
+  assert.equal(heading.children[0].textContent, "阶段播报");
+  assert.equal(body.className, "event-message-body");
+  assert.equal(narration.dataset.kind, "narration");
+  assert.equal(narration.dataset.collapsible, "true");
+  assert.equal(narration.dataset.expanded, "false");
+  assert.equal(expand.textContent, "展开全文");
+  expand.click();
+  assert.equal(narration.dataset.expanded, "true");
+  assert.equal(expand.textContent, "收起");
+  assert.equal(expand.getAttribute("aria-expanded"), "true");
+  expand.click();
+  assert.equal(narration.dataset.expanded, "false");
+
+  await appendEvent();
+  assert.equal(narration, timeline.children[0]);
+  assert.equal(narration.dataset.kind, "final");
+  assert.equal(narration.dataset.expanded, "true");
+  assert.equal(heading.children[0].textContent, "最终回复");
+  assert.equal(expand.hidden, true);
+  assert.equal(jump.textContent, "↑ 1 条新动态 · 回到顶部");
   jump.click();
-  assert.equal(scroll.scrollTop, 600);
+  assert.equal(scroll.scrollTop, 0);
   assert.equal(jump.hidden, true);
+  assert.equal(jump.dataset.unread, "false");
+
+  const reloaded = load();
+  await settle();
+  assert.equal(reloaded.ids.get("stream").dataset.order, "desc");
+  assert.equal(reloaded.ids.get("order-toggle").textContent, "倒序");
+  assert.equal(reloaded.ids.get("jump-bottom").textContent, "↑ 回到顶部");
+  assert.equal(reloaded.ids.get("timeline").children[0].dataset.kind, "final");
+  assert.equal(reloaded.ids.get("timeline").children[0].classList.contains("event-enter"), false);
+  reloaded.ids.get("order-toggle").click();
+  assert.equal(stored.get("codexMonitor.streamOrder"), "asc");
+});
+""", {"appendEvent": append_event})
+
+    def test_shipped_monitor_restores_hidden_reverse_stream_and_resyncs_jump_on_order_change(self):
+        _, directory = self.add_run()
+        events = directory / "events.jsonl"
+        events.write_bytes(b"".join(line({"type": "error", "message": f"Event {i}"}) for i in range(8)))
+
+        def append_event():
+            with events.open("ab") as stream:
+                stream.write(line({"type": "error", "message": "Arrived while hidden"}))
+
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const { ids } = page;
+  const scroll = ids.get("stream-scroll");
+  const timeline = ids.get("timeline");
+  const order = ids.get("order-toggle");
+  const jump = ids.get("jump-bottom");
+  scroll.clientHeight = 200;
+  Object.defineProperty(scroll, "scrollHeight", { get: () => timeline.children.length * 100 });
+  scroll.getBoundingClientRect = () => ({ top: 100, bottom: 300 });
+  for (const node of timeline.children) {
+    node.getBoundingClientRect = () => {
+      assert.equal(ids.get("stream").hidden, false);
+      const top = 100 + timeline.children.indexOf(node) * 100 - scroll.scrollTop;
+      return { top, bottom: top + 100 };
+    };
+  }
+
+  scroll.scrollTop = 250;
+  scroll.dispatch("scroll");
+  order.click();
+  assert.equal(scroll.scrollTop, 350);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent, "↑ 回到顶部");
+  const anchor = timeline.children[3];
+  const anchorTop = anchor.getBoundingClientRect().top;
+  ids.get("tab-reply").click();
+  assert.equal(ids.get("stream").hidden, true);
+  scroll.scrollTop = 0;
+  bridge({ action: "appendEvent" });
+  await page.poll();
+  await settle();
+  assert.match(timeline.children[0].textContent, /Arrived while hidden/);
+  assert.equal(jump.textContent, "↑ 1 条新动态 · 回到顶部");
+  assert.equal(jump.dataset.unread, "true");
+  assert.equal(jump.hidden, false);
+
+  ids.get("tab-stream").click();
+  assert.equal(scroll.scrollTop, 450);
+  assert.equal(anchor.getBoundingClientRect().top, anchorTop);
+  assert.equal(jump.textContent, "↑ 1 条新动态 · 回到顶部");
+  assert.equal(jump.hidden, false);
+
+  scroll.scrollTop = 0;
+  order.click();
+  assert.equal(scroll.scrollTop, 700);
+  assert.equal(jump.textContent, "↓ 回到底部");
+  assert.equal(jump.dataset.unread, "false");
+  assert.equal(jump.hidden, true);
+});
+""", {"appendEvent": append_event})
+
+    def test_shipped_monitor_clocks_only_time_commands_observed_live(self):
+        _, directory = self.add_run()
+        events = directory / "events.jsonl"
+        historical = line(item("item.started", "command_execution", id="old", command="sleep 20"))
+        events.write_bytes(line({"type": "turn.started"}) * 128 + historical)
+
+        def append_event():
+            with events.open("ab") as stream:
+                stream.write(line(item("item.started", "command_execution", id="live", command="sleep 10")))
+
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const clocks = () => page.ids.get("active-commands").querySelectorAll("span")
+    .filter((node) => node.classList.contains("active-cmd-clock")).map((node) => node.textContent);
+  assert.deepEqual(clocks(), ["运行中"]);
+  const now = Date.now();
+  page.runInterval(1000, now);
+  bridge({ action: "appendEvent" });
+  await page.poll();
+  await settle();
+  assert.deepEqual(clocks(), ["运行中", "00:00"]);
+  page.runInterval(1000, now + 1000);
+  assert.deepEqual(clocks(), ["运行中", "00:01"]);
 });
 """, {"appendEvent": append_event})
 
@@ -2355,6 +2649,191 @@ run(async () => {
 });
 """)
 
+    def test_shipped_monitor_folds_local_command_output_at_fifteen_lines(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const { renderEvent } = page.window.CodexMonitorRender;
+  const block = (event) => renderEvent({ kind: "command_completed", ...event })
+    .querySelectorAll("div").find((node) => node.classList.contains("command-output-block"));
+  const lines = Array.from({ length: 15 }, (_, i) => i === 7 ? "" : "  line " + i);
+  const shortText = lines.slice(0, 14).join("\n") + "\r\n";
+  const short = block({ output_preview: shortText });
+  assert.equal(short.children[0].textContent, "输出预览复制");
+  assert.equal(short.children[1].className, "command-output");
+  assert.equal(short.children[1].textContent, shortText);
+  const output = lines.join("\n");
+  const [heading, viewport] = block({ output_preview: output }).children;
+  const [, local, copy] = heading.children;
+  const fold = viewport.children[6];
+  const [toggle, middle] = fold.children;
+  assert.deepEqual(viewport.children.slice(0, 6).map((node) => node.textContent), lines.slice(0, 6));
+  assert.deepEqual(viewport.children.slice(-6).map((node) => node.textContent), lines.slice(-6));
+  assert.deepEqual(middle.children.map((node) => node.textContent), lines.slice(6, -6));
+  const check = (expanded) => {
+    assert.equal(viewport.dataset.expanded, String(expanded));
+    assert.equal(fold.dataset.collapsed, String(!expanded));
+    assert.equal(toggle.getAttribute("aria-expanded"), String(expanded));
+    assert.equal(middle.hidden, !expanded);
+    assert.equal(toggle.textContent, expanded ? "收起中间 3 行输出" : "⋯ 展开中间 3 行输出");
+    assert.equal(local.textContent, expanded ? "折叠中间" : "展开全部");
+  };
+  check(false);
+  await copy.click();
+  assert.equal(page.clipboard.at(-1), output);
+  await toggle.click();
+  check(true);
+  await local.click();
+  check(false);
+
+  const [tailHeading, tailViewport] = block({
+    output_preview: "start", output_tail: "end", output_truncated: true,
+  }).children;
+  assert.equal(tailHeading.textContent, "输出预览已截断复制");
+  assert.deepEqual(tailViewport.children.filter((node) => node.className === "output-line")
+    .map((node) => node.textContent), ["start", "end"]);
+  assert.equal(tailViewport.children[1].children[0].disabled, true);
+});
+""")
+
+    def test_shipped_monitor_command_output_loads_through_http_and_retries(self):
+        run_id, directory = self.add_run()
+        lines = [f"{i:03d} " + "x" * 250 for i in range(180)]
+        output = "\n".join(lines) + "\n"
+        prefix = line({"type": "turn.started"})
+        command = line(item("item.completed", "command_execution", id="cmd", aggregated_output=output))
+        (directory / "events.jsonl").write_bytes(prefix + command)
+        page = self.events(run_id)
+        fixture = {"path": f"/api/runs/{run_id}/output", "output": output, "event": page["events"][1],
+                   "generation": page["generation"], "workspace": (self.temp / "project").as_uri()}
+        self.run_node_monitor("const fixture = " + json.dumps(fixture) + ";\n" + r"""
+run(async () => {
+  let attempts = 0;
+  let fail;
+  const page = boot(monitorUrl(), undefined, async (path) => {
+    if (path.startsWith(fixture.path + "?") && ++attempts === 1) {
+      await new Promise((_, reject) => { fail = reject; });
+    }
+  });
+  page.window.dispatch("message", {
+    source: page.window.parent, data: { type: "workspace-change", payload: { workspaceUris: [fixture.workspace] } },
+  });
+  await settle();
+  const lines = fixture.output.slice(0, -1).split("\n");
+  const block = page.ids.get("timeline").querySelectorAll("div")
+    .find((node) => node.classList.contains("command-output-block"));
+  const [heading, viewport] = block.children;
+  const [, local, copy] = heading.children;
+  const fold = viewport.children[6];
+  const [toggle] = fold.children;
+  const checkPreview = () => {
+    assert.equal(viewport.dataset.expanded, "false");
+    assert.deepEqual(viewport.children.slice(0, 6).map((node) => node.textContent), lines.slice(0, 6));
+    assert.deepEqual(viewport.children.slice(-6).map((node) => node.textContent), lines.slice(-6));
+  };
+  checkPreview();
+  assert.equal(attempts, 0);
+  assert.equal(toggle.textContent, "⋯ 展开中间 168 行输出（共 44.8 KiB）");
+  assert.equal(heading.querySelectorAll("span").some((node) => node.className === "pill"), false);
+  await copy.click();
+  assert.equal(page.clipboard.at(-1), fixture.event.output_preview);
+
+  const failed = toggle.click();
+  assert.equal(toggle.textContent, "正在加载完整输出…");
+  assert.ok(toggle.disabled && local.disabled);
+  await local.click();
+  await toggle.dispatch("click");
+  assert.equal(attempts, 1);
+  fail(new Error("connection dropped"));
+  await failed;
+  checkPreview();
+  assert.ok(!toggle.disabled && !local.disabled);
+  assert.equal(toggle.textContent, "加载完整输出失败，点击重试");
+
+  await local.click();
+  assert.equal(attempts, 2);
+  const [request] = page.requests.filter(({ path }) => path.startsWith(fixture.path + "?"));
+  assert.equal(request.status, 200);
+  assert.deepEqual(Object.fromEntries(new URL(request.path, monitorUrl()).searchParams), {
+    scope: "current", conversationId: "cid", workspaceUri: fixture.workspace,
+    start_offset: String(fixture.event.start_offset), end_offset: String(fixture.event.end_offset),
+    item_id: "cmd", generation: fixture.generation,
+  });
+  assert.equal(viewport.dataset.expanded, "true");
+  assert.equal(toggle.textContent, "收起中间 168 行输出");
+  assert.equal(fold.dataset.collapsed, "false");
+  assert.equal(fold.children[1].hidden, false);
+  assert.deepEqual(viewport.querySelectorAll("span").map((node) => node.textContent), lines);
+  await copy.click();
+  assert.equal(page.clipboard.at(-1), fixture.output);
+  await toggle.click();
+  checkPreview();
+  await copy.click();
+  assert.equal(page.clipboard.at(-1), fixture.output);
+  await local.click();
+  assert.equal(viewport.dataset.expanded, "true");
+  assert.equal(attempts, 2);
+});
+""")
+
+    def test_shipped_monitor_can_refold_a_loaded_single_line(self):
+        self.run_node_monitor(r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const start = "SINGLELINE_START_";
+  const end = "SINGLELINE_END";
+  const clippedHead = start + "h".repeat(359 - start.length) + "😀";
+  const clippedTail = "😀" + "t".repeat(239 - end.length) + end;
+  const preview = clippedHead + "h".repeat(3700);
+  const tailText = "t".repeat(300) + clippedTail + "\n";
+  const full = preview + tailText;
+  let requests = 0;
+  const node = page.window.CodexMonitorRender.renderEvent({
+    kind: "command_completed", output_preview: preview, output_tail: tailText,
+    output_bytes: Buffer.byteLength(full), output_lines: 1, output_truncated: true, start_offset: 0, end_offset: 5100,
+  }, { loadCommandOutput: async () => {
+    requests++;
+    return { output: full, truncated: true };
+  } });
+  const [heading, viewport] = node.querySelectorAll("div")
+    .find((element) => element.classList.contains("command-output-block")).children;
+  const [, local, copy] = heading.children;
+  const [head, fold, tail] = viewport.children;
+  const [toggle, middle] = fold.children;
+  assert.equal(head.textContent, clippedHead + "…");
+  assert.equal(tail.textContent, "…" + clippedTail);
+  assert.equal(Array.from(tail.textContent.slice(1)).length, 240);
+  assert.match(toggle.textContent, /^⋯ 展开全部输出（共 /);
+  const checkExpanded = () => {
+    assert.equal(viewport.dataset.expanded, "true");
+    assert.equal(viewport.children[0].textContent, full.slice(0, -1));
+    assert.equal(viewport.children[1], fold);
+    assert.equal(fold.hidden, false);
+    assert.equal(toggle.textContent, "收起预览");
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(middle.hidden, true);
+    assert.equal(local.textContent, "收起预览");
+  };
+  await toggle.click();
+  checkExpanded();
+  await toggle.click();
+  assert.equal(viewport.dataset.expanded, "false");
+  await local.click();
+  checkExpanded();
+  await local.click();
+  assert.equal(viewport.dataset.expanded, "false");
+  await toggle.click();
+  checkExpanded();
+  assert.equal(requests, 1);
+  assert.deepEqual(heading.querySelectorAll("span").filter((element) => element.className === "pill")
+    .map((element) => [element.textContent, element.dataset.tone]), [["已截断", "warm"]]);
+  await copy.click();
+  assert.equal(page.clipboard.at(-1), full);
+});
+""")
+
     def test_narration_renders_pretty_json_and_markdown(self):
         self.run_node_monitor(r"""
 run(async () => {
@@ -2363,17 +2842,18 @@ run(async () => {
   const R = page.window.CodexMonitorRender;
   const text = '{"verdict":"ok","summary":"done"}';
   const final = R.renderNarration({ text, truncated: true }, true);
-  const [heading, json] = final.node.children;
+  const [heading, body] = final.node.children;
+  const [json] = body.children;
   assert.deepEqual(heading.children.map((child) => child.textContent), ["最终回复", "已截断", "复制"]);
   assert.equal(heading.children.at(-1).className, "copy");
   assert.equal(json.className, "pretty-json");
   assert.equal(json.textContent, '{\n  "verdict": "ok",\n  "summary": "done"\n}');
   assert.deepEqual(json.querySelectorAll("span").map((token) => token.className),
     ["json-key", "json-string", "json-key", "json-string"]);
-  assert.equal(R.renderNarration({ text }, false).node.children[1].className, "pretty-json");
+  assert.equal(R.renderNarration({ text }, false).node.children[1].children[0].className, "pretty-json");
 
   const prose = R.renderNarration({ text: "See [Renderer](static/render.js) and `renderRichText`." }, false);
-  const markdown = prose.node.children[1];
+  const [markdown] = prose.node.children[1].children;
   assert.equal(prose.label.textContent, "阶段播报");
   assert.equal(markdown.className, "markdown");
   const [reference] = markdown.querySelectorAll("span");
@@ -2856,7 +3336,7 @@ run(async () => {
   });
   await settle();
   const timeline = page.ids.get("timeline");
-  const cards = () => timeline.querySelectorAll("details").filter((node) => node.className === "event-row event-file");
+  const cards = () => timeline.querySelectorAll("details").filter((node) => node.classList.contains("event-file"));
   const [card] = cards();
   card.open = true;
   const [changed, unchanged] = card.querySelectorAll("details");
@@ -2892,7 +3372,7 @@ run(async () => {
     [["diff-line", "remove", "-old"], ["diff-line", "add", "+new"]]);
   assert.equal(unchanged.children[0].children[2].textContent, "");
   assert.equal(unchanged.children[1].textContent, "该文件在最终补丁中无净差异（或未采集补丁）");
-  const [renamed] = cards()[0].querySelectorAll("details");
+  const [renamed] = cards().at(-1).querySelectorAll("details");
   assert.equal(renamed.children[0].children[1].textContent, "renamed.py");
   assert.equal(renamed.children[0].children[2].textContent, "0");
   assert.equal(renamed.children[1].childElementCount, 0);
@@ -3212,6 +3692,43 @@ run(async () => {
         expected = {"v": 1, "run_id": run_id, "summary": None, "verification": None, "patch": None, "stderr": None}
         for query in ({"conversationId": "cid"}, {"workspaceUri": (directory.parent / "project").as_uri()}):
             self.assertEqual(self.json(path, query=query)[0], expected)
+
+    def test_command_output_route_validates_offsets_generation_and_scope(self):
+        run_id, directory = self.add_run()
+        path = f"/api/runs/{run_id}/output"
+        events = directory / "events.jsonl"
+        prefix = line({"type": "thread.started"})
+        output = "字" * 1600 + "\n--token output-canary"
+        events.write_bytes(prefix + line(item("item.completed", "command_execution", id="cmd", output=output)))
+        page = self.events(run_id)
+        command = page["events"][1]
+        span = {"start_offset": command["start_offset"], "end_offset": command["end_offset"],
+                "item_id": command["item_id"], "generation": page["generation"]}
+        for scope in ({"scope": "all"}, {"conversationId": "cid"}, {"workspaceUri": (self.temp / "project").as_uri()}):
+            with self.subTest(scope=scope):
+                payload, _ = self.json(path, query={**span, **scope})
+                self.assertEqual(payload, {
+                    "v": 1, "run_id": run_id, **span, "output": "字" * 1600 + "\n--token [REDACTED]",
+                    "output_bytes": len(output.encode()), "truncated": False,
+                })
+        for scope in ({}, {"conversationId": "other"}, {"workspaceUri": (self.temp / "other").as_uri()}):
+            with self.subTest(scope=scope):
+                self.assertEqual(self.json(path, query={**span, **scope}, status=404)[0], {"error": "not_found"})
+        query = {**span, "scope": "all"}
+        for invalid in ({}, {"start_offset": "0"}, {"end_offset": "1"}, {**span, "start_offset": "-1"},
+                        {**span, "end_offset": "1.5"}, {**span, "start_offset": len(prefix) + 1}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.json(path, query={**invalid, "scope": "all"}, status=400)[0],
+                                 {"error": "invalid_offset"})
+        for invalid in ({"item_id": "wrong"}, {"start_offset": 0, "end_offset": len(prefix)}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.json(path, query={**query, **invalid}, status=404)[0], {"error": "not_found"})
+        self.assertEqual(self.json(path, query={**query, "generation": "stale"}, status=409)[0],
+                         {"error": "reset_required"})
+        self.assertEqual(self.json(path, query=query, token=None, status=401)[0], {"error": "unauthorized"})
+        self.assertEqual(self.json(path, query=query, method="POST", status=404)[0], {"error": "not_found"})
+        events.unlink()
+        self.assertEqual(self.json(path, query=query, status=404)[0], {"error": "not_found"})
 
     def test_artifacts_etag_and_allowlisted_content_change_with_artifact_files(self):
         run_id, directory = self.add_run(phase="done")

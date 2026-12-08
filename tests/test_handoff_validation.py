@@ -325,6 +325,20 @@ class HandoffValidationAndInspectTests(HandoffFixture):
         self.assertTrue(any("section 9 is reserved" in error for error in errors), errors)
         self.assertTrue(any(str(src / "missing.py") in error for error in errors), errors)
 
+    def test_packet_ignores_ratios_and_assignments_but_rejects_missing_relative_paths(self):
+        evidence = (
+            "Checks passed `16/16`, `181/181`, [samples](0/8), and [rates](<1.5/2.0>). "
+            "Settings were `OUT=runs/exp1`, `key=/tmp/nonexistent`, and [config](<PYTHONPATH=a/b>)."
+        )
+        self.assert_invalid(self.packet_text(section6=evidence + " See `missing/file.py` for evidence."),
+                            f"Referenced path does not exist: {self.workspace / 'missing/file.py'}",
+                            workspaces=(self.workspace,))
+
+        draft = self.write_packet(self.packet_text(section6=evidence))
+        args = ("--packet", draft, "--workspace", self.workspace)
+        self.assertEqual(self.invoke("validate", *args)["referenced_paths"], [])
+        self.assertEqual(self.invoke("create", *args, "--dry-run")["status"], "dry_run")
+
     def test_short_csrf_literals_preserve_json_keys_and_explicit_headers_redact(self):
         for token in ("a", "ok"):
             env = {"ANTIGRAVITY_CSRF_TOKEN": token}

@@ -41,7 +41,13 @@ _HEADER = re.compile(
     rf"""(?P<prefix>(?<![\w-])(?:--header["']?{_ARG_SEPARATOR}|-H(?:["']?{_ARG_SEPARATOR})?))
         (?P<value>{_VALUE})""", re.VERBOSE,
 )
-_SENSITIVE_HEADER = re.compile(r"""^[\s"'\\$]*(?:authorization|cookie|x-api-key|x-auth(?:-[\w-]+)?)[\s"'\\]*:""", re.I)
+_SENSITIVE_HEADER_NAME = (
+    r"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth(?:-[\w-]+)?|x-[\w-]*token)"
+)
+_SENSITIVE_HEADER = re.compile(rf"""^[\s"'\\$]*{_SENSITIVE_HEADER_NAME}[\s"'\\]*:""", re.I)
+_RAW_SENSITIVE_HEADER = re.compile(
+    rf"^(?P<prefix>[ \t]*(?:[<>][ \t]+)?{_SENSITIVE_HEADER_NAME}[ \t]*:)[^\r\n]*", re.I | re.M,
+)
 _UNQUOTED_HEADER_TAIL = re.compile(r"[^;|&<>\r\n]*")
 _ASSIGNMENT = re.compile(
     rf"""(?<![\w-])(?:(?P<double>")|(?P<single>'))?(?P<key>[A-Za-z_][A-Za-z0-9_]*)=
@@ -76,6 +82,10 @@ class ResetRequiredError(ValueError):
     def __init__(self, generation):
         super().__init__("Events generation or size changed")
         self.generation = generation
+
+
+class CommandOutputNotFoundError(Exception):
+    pass
 
 
 def _mask_headers(text):
@@ -159,7 +169,14 @@ def redact_untrusted_text(text, *, mask_cli_args=False):
         text = _mask_headers(text)
         text = _SENSITIVE_FLAG.sub(lambda match: match["prefix"] + _REDACTED, text)
         text = _ASSIGNMENT.sub(_mask_assignment, text)
-    return env.redact_secrets(text)
+    # The general secret masker would remove some header names along with their values.
+    parts = []
+    start = 0
+    for header in _RAW_SENSITIVE_HEADER.finditer(text):
+        parts.extend((env.redact_secrets(text[start:header.start()]), header["prefix"] + " " + _REDACTED))
+        start = header.end()
+    parts.append(env.redact_secrets(text[start:]))
+    return "".join(parts)
 
 
 def truncate_utf8(text, max_bytes):
@@ -217,8 +234,17 @@ def _item_event(event_type, item):
         }
         if completed:
             output = item.get("aggregated_output", item.get("output"))
-            preview, truncated = _preview(output, 4096)
+            redacted = redact_untrusted_text(_text(output), mask_cli_args=True)
+            preview, truncated = truncate_utf8(redacted, 4096)
             event.update(output_preview=preview, output_bytes=_text_bytes(output), output_truncated=truncated)
+            if truncated:
+                remainder = redacted[len(preview):].encode("utf-8", errors="replace")
+                tail = remainder[-2048:].decode("utf-8", errors="ignore")
+                if len(remainder) > 2048 and remainder[-2049:-2048] != b"\n":
+                    _, _, full_lines = tail.partition("\n")
+                    if full_lines:
+                        tail = full_lines
+                event.update(output_tail=tail, output_lines=len(redacted.splitlines()))
         return event
     if item_type == "file_change":
         raw = item.get("changes")
@@ -536,6 +562,47 @@ def _remember(cache, key, state):
 
 def _json_size(value):
     return len(json.dumps(value).encode("utf-8"))
+
+
+def read_command_output(events_fd, *, run_id, start_offset, end_offset, item_id=None, expected_generation=None,
+                        max_line_bytes=1048576, max_output_bytes=1048576):
+    """Read one completed command by its projected byte offsets."""
+    if (type(start_offset) is not int or type(end_offset) is not int or not 0 <= start_offset < end_offset
+            or end_offset - start_offset > max_line_bytes):
+        raise InvalidOffsetError("Invalid command output span")
+    info = os.fstat(events_fd)
+    generation = f"{run_id}:{info.st_dev}:{info.st_ino}"
+    if (expected_generation is not None and expected_generation != generation) or end_offset > info.st_size:
+        raise ResetRequiredError(generation)
+    if start_offset > 0 and os.pread(events_fd, 1, start_offset - 1) != b"\n":
+        raise InvalidOffsetError("Command output offset must follow a newline")
+    length = end_offset - start_offset
+    raw_line = os.pread(events_fd, length, start_offset)
+    if len(raw_line) < length:
+        raise ResetRequiredError(generation)
+    if b"\n" in raw_line[:-1]:
+        raise InvalidOffsetError("Command output span must cover a single JSONL record")
+    if end_offset != info.st_size and not raw_line.endswith(b"\n"):
+        raise InvalidOffsetError("Command output span must end at a line boundary")
+    try:
+        raw = json.loads(raw_line.decode("utf-8", errors="replace"), parse_constant=reject_json_constant)
+    except (ValueError, RecursionError) as exc:
+        raise CommandOutputNotFoundError from exc
+    if not isinstance(raw, dict) or raw.get("type") != "item.completed":
+        raise CommandOutputNotFoundError
+    item = raw.get("item")
+    if not isinstance(item, dict) or item.get("type") != "command_execution":
+        raise CommandOutputNotFoundError
+    command_id = _short(item.get("id"))
+    if item_id is not None and command_id != item_id:
+        raise CommandOutputNotFoundError
+    output = item.get("aggregated_output", item.get("output"))
+    text, truncated = _preview(output, max_output_bytes)
+    return {
+        "v": 1, "run_id": run_id, "generation": generation, "item_id": command_id,
+        "start_offset": start_offset, "end_offset": end_offset, "output": text,
+        "output_bytes": _text_bytes(output), "truncated": truncated,
+    }
 
 
 def read_events_page(events_fd, *, run_id, offset=0, expected_generation=None, max_scan_bytes=262144,

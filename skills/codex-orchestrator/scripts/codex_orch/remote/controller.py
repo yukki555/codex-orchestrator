@@ -2570,7 +2570,7 @@ def _parser() -> argparse.ArgumentParser:
         if name in ("logs", "triage"):
             command.set_defaults(format="text")
         if name in ("validate", "plan", "start"):
-            command.add_argument("--cluster")
+            command.add_argument("--cluster", "--clusters", dest="cluster")
             command.add_argument("--manifest", type=Path, required=name != "start")
             command.add_argument("--allow-off-limits", action="store_true")
         if name == "start":
@@ -2627,7 +2627,7 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--ssh-target", required=True)
             command.add_argument("--ssh-port", type=int)
             command.add_argument("--persist", action="store_true")
-            command.add_argument("--cluster")
+            command.add_argument("--cluster", "--clusters", dest="cluster")
         elif name == "stop":
             command.add_argument("--kill-remote", action="store_true")
         elif name == "add-tasks":
@@ -2638,8 +2638,8 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument("--name", required=name == "adopt")
             for flag in ("nodes", "gpus", "keep-alive-s"):
                 command.add_argument(f"--{flag}", type=int)
-            for flag in ("queue", "cluster"):
-                command.add_argument(f"--{flag}")
+            command.add_argument("--queue")
+            command.add_argument("--cluster", "--clusters", dest="cluster")
             for flag in ("run-dir", "workspace"):
                 command.add_argument(f"--{flag}", type=Path)
             if name == "adopt":
@@ -2654,7 +2654,7 @@ def _parser() -> argparse.ArgumentParser:
         elif name == "ps":
             command.add_argument("--all", dest="all_runs", action="store_true")
         elif name == "overview":
-            command.add_argument("--cluster")
+            command.add_argument("--cluster", "--clusters", dest="cluster")
             command.add_argument("--allow-off-limits", action="store_true")
     return parser
 

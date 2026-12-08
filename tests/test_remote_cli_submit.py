@@ -12,10 +12,30 @@ try:
 except ImportError:
     from test_remote_transport import SimulatedDispatchTestBase
 
+from codex_orch.remote.controller import _parser
 from codex_orch.remote.models import DispatchManifest, load_cluster_config, render_task_command
 
 
 class SubmitCliTests(SimulatedDispatchTestBase):
+    def test_clusters_alias_matches_cluster_on_every_inventory_command(self):
+        parser = _parser()
+        cluster = str(self.cluster)
+        for command, required_args in (
+            ("validate", ["--manifest", "jobs.json"]),
+            ("plan", ["--manifest", "jobs.json"]),
+            ("start", ["--run-dir", str(self.run_dir)]),
+            ("host-set", ["--host", "a", "--ssh-target", "host-a"]),
+            ("submit", ["--name", "eval", "--cmd", "true"]),
+            ("sweep", ["--name", "eval", "--cmd", "true"]),
+            ("adopt", ["--host", "a", "--name", "eval", "--job-id", "job-1"]),
+            ("overview", []),
+        ):
+            with self.subTest(command=command):
+                args = [command, *required_args]
+                expected = parser.parse_args([*args, "--cluster", cluster])
+                self.assertEqual(expected.cluster, cluster)
+                self.assertEqual(parser.parse_args([*args, "--clusters", cluster]), expected)
+
     def test_submit_and_sweep_dispatch_items_to_tagged_hosts_from_remote_cwd(self):
         self.config([self.task("unused")], {
             "a": self.host(count=1, tags=["ppu", "eval", "shared"]),
