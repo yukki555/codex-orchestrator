@@ -15,7 +15,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from glob import escape as escape_glob
@@ -1098,7 +1098,7 @@ def _prune_durable_runs(runs_fd, *, keep_name=None):
         total -= size
 
 
-def _mirror_terminal_receipt(run, attempt):
+def _mirror_terminal_receipt(run, attempt) -> Path | None:
     try:
         with _receipt_directory(attempt.directory) as source_fd:
             summary = _read_receipt(source_fd, "summary.json", MAX_DURABLE_SUMMARY_BYTES)
@@ -1106,7 +1106,8 @@ def _mirror_terminal_receipt(run, attempt):
                 verification = _read_receipt(source_fd, "verification.json", MAX_DURABLE_VERIFICATION_BYTES)
             except (OSError, ValueError):
                 verification = None
-        with _receipt_directory(env.plugin_data_dir() / "runs", create=True) as runs_fd:
+        runs_dir = (env.plugin_data_dir() / "runs").absolute()
+        with _receipt_directory(runs_dir, create=True) as runs_fd:
             fcntl.flock(runs_fd, fcntl.LOCK_EX)
             out_path = os.path.abspath(run.out)
             basename = Path(out_path).name or "run"
@@ -1138,19 +1139,33 @@ def _mirror_terminal_receipt(run, attempt):
                 collision += 1
                 key = f"run-{suffix}-{collision}"
             _prune_durable_runs(runs_fd, keep_name=key)
+            return runs_dir / key / relative
     except (OSError, RuntimeError, ValueError):
         # Local attempt publication remains authoritative if durable storage is unavailable.
-        pass
+        return None
 
 
-def publish(run, attempt, summary):
+def _mirror_monitor_artifacts(attempt, durable_attempt):
+    with suppress(OSError, RuntimeError, ValueError):
+        runs_dir = durable_attempt.parents[2]
+        with _receipt_directory(attempt.directory) as source_fd, _receipt_directory(runs_dir) as runs_fd:
+            fcntl.flock(runs_fd, fcntl.LOCK_EX)
+            with _receipt_directory(durable_attempt.relative_to(runs_dir), parent_fd=runs_fd) as attempt_fd:
+                for name, limit in (("live.json", 256 * 1024), ("events.jsonl", 16 * 1024 * 1024),
+                                    ("changes.patch", 4 * 1024 * 1024), ("stderr.log", 1024 * 1024)):
+                    with suppress(OSError, ValueError):
+                        _write_receipt(attempt_fd, name, _read_receipt(source_fd, name, limit))
+            _prune_durable_runs(runs_fd, keep_name=durable_attempt.parents[1].name)
+
+
+def publish(run, attempt, summary) -> Path | None:
     # Attempt summaries refer to their own files. The compatibility summary
     # and its aliases can advance without changing that evidence.
     historical = dict(summary)
     for key in ("last_message", "events", "stderr", "summary_json"):
         historical[key] = str(attempt.file(ARTIFACT_NAMES[key]))
     write_json(attempt.file("summary.json"), historical)
-    _mirror_terminal_receipt(run, attempt)
+    durable_attempt = _mirror_terminal_receipt(run, attempt)
     with (attempt.directory.parent / ".publish.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
@@ -1158,7 +1173,7 @@ def publish(run, attempt, summary):
         except (OSError, ValueError, RecursionError):
             info = None
         if isinstance(info, dict) and type(info.get("attempt_num")) is int and info["attempt_num"] > attempt.number:
-            return
+            return durable_attempt
         previous = info.get("attempt_artifacts", {}) if isinstance(info, dict) else {}
         for key, name in ARTIFACT_NAMES.items():
             if name == "summary.json":
@@ -1172,6 +1187,7 @@ def publish(run, attempt, summary):
             ):
                 alias.unlink(missing_ok=True)
         write_json(run.out / "summary.json", summary)
+    return durable_attempt
 
 
 def shell_quote(word):
@@ -1942,8 +1958,11 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
             last_message_path=aliases["last_message"], summary_path=aliases["summary_json"],
         )
     summary["stdout_truncated"] = truncated
-    publish(run, attempt, summary)
+    durable_attempt = publish(run, attempt, summary)
     tracker.finish(status, exit_code)
+    if durable_attempt is not None:
+        _mirror_monitor_artifacts(attempt, durable_attempt)
+        tracker.attach_durable(durable_attempt)
     announce(summary, failure_line, preview, structured_error, event_errors, stderr_tail)
     return exit_code
 

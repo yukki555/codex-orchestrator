@@ -181,11 +181,15 @@ class SingleRunnerTests(CodexTestCase):
         """)
         self._consult_in_process()
         attempt = self.out / "attempts/attempt-001"
-        durable = Path(self.env["CODEX_ORCH_PLUGIN_DATA"]) / "runs/output/attempts/attempt-001"
-        for name in ("summary.json", "verification.json"):
-            self.assertEqual((durable / name).read_bytes(), (attempt / name).read_bytes())
+        plugin_data = Path(self.env["CODEX_ORCH_PLUGIN_DATA"])
+        durable = plugin_data / "runs/output/attempts/attempt-001"
+        registry = plugin_data / "live_runs/v1"
+        names = ("summary.json", "verification.json", "live.json", "events.jsonl", "stderr.log")
+        artifacts = {name: (attempt / name).read_bytes() for name in names}
+        for name, original in artifacts.items():
+            self.assertEqual((durable / name).read_bytes(), original)
             self.assertFalse((durable / name).is_symlink())
-        self.assertEqual({path.name for path in durable.iterdir()}, {"summary.json", "verification.json"})
+        self.assertEqual({path.name for path in durable.iterdir()}, set(names))
 
         def report():
             result = run_cli(analytics.main, ["--format", "json"])
@@ -197,6 +201,14 @@ class SingleRunnerTests(CodexTestCase):
             self.assertEqual(before["total_attempts"], 1)
             shutil.rmtree(temporary_runs)
             self.assertEqual(report(), before)
+            public, = live_state.list_runs(registry, scope="all")["runs"]
+            self.assert_fields(public, run_id=json.loads(artifacts["live.json"])["run_id"], phase="done",
+                               result={"status": "ok", "exit_code": 0}, has_events=True)
+            index, _ = live_state.resolve_run_for_read(registry, public["run_id"], scope="all")
+            self.assertEqual(Path(index["durable_dir"]), durable)
+            for name in ("live.json", "events.jsonl", "summary.json"):
+                with os.fdopen(live_state.open_attempt_file(index, name), "rb") as stream:
+                    self.assertEqual(stream.read(), artifacts[name])
             self._consult_in_process()
             self.assertEqual(report()["total_attempts"], 2)
 

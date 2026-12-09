@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -262,14 +262,41 @@ def _open_regular(directory_fd, filename, flags=os.O_RDONLY):
         raise
 
 
+def _check_attempt_identity(directory_fd, recorded_dev, recorded_ino):
+    info = os.fstat(directory_fd)
+    if str(info.st_ino) == recorded_ino:
+        if str(info.st_dev) == recorded_dev:
+            return
+        if sys.platform == "darwin":
+            # APFS can assign a different device minor number after a reboot.
+            with suppress(ValueError, OverflowError):
+                if os.major(info.st_dev) == os.major(int(recorded_dev)):
+                    return
+    raise PermissionError("Attempt directory identity changed")
+
+
 def open_attempt_file(index_entry, filename):
     """Return a read-only descriptor for an allowlisted file in the registered attempt."""
     if filename not in _ATTEMPT_FILES:
         raise ValueError("Invalid attempt filename")
-    with _directory(index_entry["attempt_dir"]) as directory_fd:
-        info = os.fstat(directory_fd)
-        if (str(info.st_dev), str(info.st_ino)) != (index_entry["attempt_dev"], index_entry["attempt_ino"]):
-            raise PermissionError("Attempt directory identity changed")
+    recorded_dev, recorded_ino = index_entry["attempt_dev"], index_entry["attempt_ino"]
+    if not isinstance(recorded_dev, str) or not isinstance(recorded_ino, str):
+        raise PermissionError("Attempt directory identity changed")
+    with ExitStack() as directories:
+        try:
+            directory_fd = directories.enter_context(_directory(index_entry["attempt_dir"]))
+        except FileNotFoundError as missing:
+            durable_dir = index_entry.get("durable_dir")
+            recorded_dev = index_entry.get("durable_dev")
+            recorded_ino = index_entry.get("durable_ino")
+            if (not isinstance(durable_dir, str) or not os.path.isabs(durable_dir)
+                    or not isinstance(recorded_dev, str) or not isinstance(recorded_ino, str)):
+                raise
+            try:
+                directory_fd = directories.enter_context(_directory(durable_dir))
+            except ValueError:
+                raise missing from None
+        _check_attempt_identity(directory_fd, recorded_dev, recorded_ino)
         return _open_regular(directory_fd, filename)
 
 
@@ -293,18 +320,28 @@ def read_artifact_json(stream, size):
     return value
 
 
-def _read_bundle(registry_fd, run_id):
+def _read_index(registry_fd, run_id):
     index = _read_json(_open_regular(registry_fd, f"{run_id}.json"))
     if (index.get("v") != 1 or index.get("run_id") != run_id
-            or not isinstance(index.get("attempt_dir"), str) or not os.path.isabs(index["attempt_dir"])):
+            or not isinstance(index.get("attempt_dir"), str) or not os.path.isabs(index["attempt_dir"])
+            or not isinstance(index.get("attempt_dev"), str) or not isinstance(index.get("attempt_ino"), str)):
         raise ValueError("Invalid live index entry")
-    live = _read_json(open_attempt_file(index, "live.json"))
+    return index
+
+
+def _read_live(fd, run_id):
+    live = _read_json(fd)
     if (live.get("v") != 1 or live.get("run_id") != run_id or live.get("phase") not in _PHASES
             or type(live.get("attempt_num")) is not int
             or not isinstance(live.get("started_at"), str)
             or not isinstance(live.get("workspace_dir"), str)):
         raise ValueError("Invalid live record")
-    return index, live
+    return live
+
+
+def _read_bundle(registry_fd, run_id):
+    index = _read_index(registry_fd, run_id)
+    return index, _read_live(open_attempt_file(index, "live.json"), run_id)
 
 
 _READ_ERRORS = (OSError, ValueError, TypeError, KeyError, RecursionError)
@@ -541,7 +578,15 @@ def _gc_locked(directory_fd, now):
     liveness_cache = {}
     for run_id in _index_ids(directory_fd):
         try:
-            index, live = _read_bundle(directory_fd, run_id)
+            index = _read_index(directory_fd, run_id)
+            try:
+                live_fd = open_attempt_file(index, "live.json")
+            except FileNotFoundError:
+                if isinstance(index.get("registered_at"), str):
+                    with suppress(OSError):
+                        os.unlink(f"{run_id}.json", dir_fd=directory_fd)
+                continue
+            live = _read_live(live_fd, run_id)
             if live["phase"] != "done" and evaluate_liveness(live, cache=liveness_cache) != "interrupted":
                 continue
             timestamp = live.get("finished_at") or live.get("updated_at") or index["registered_at"]
@@ -567,7 +612,8 @@ def _gc_locked(directory_fd, now):
 def gc_index(registry_dir, *, now=None):
     """Best-effort producer collection. The lock and deletions stay inside the registry."""
     with suppress(OSError, ValueError), _directory(registry_dir) as directory_fd:
-        with _index_lock(directory_fd, ".gc.lock", fcntl.LOCK_NB):
+        with (_index_lock(directory_fd, ".gc.lock", fcntl.LOCK_NB),
+              _index_lock(directory_fd, ".admit.lock", fcntl.LOCK_NB)):
             _gc_locked(directory_fd, time.time() if now is None else now)
 
 
@@ -646,6 +692,20 @@ class LiveAttemptTracker:
         gc_index(self.registry)
         with _directory(self.registry) as registry_fd, _index_lock(registry_fd, ".admit.lock", 0):
             if sum(1 for _ in _index_ids(registry_fd)) < _MAX_INDEX:
+                _atomic_json(registry_fd, f"{run_id}.json", index)
+
+    def attach_durable(self, durable_dir):
+        if self.registry is None:
+            return
+        with suppress(*_READ_ERRORS, RuntimeError):
+            path = Path(durable_dir).absolute()
+            durable_path = Path(os.path.realpath(path.parent)) / path.name
+            with _directory(durable_path) as durable_fd:
+                info = os.fstat(durable_fd)
+            run_id = self.record["run_id"]
+            with _directory(self.registry) as registry_fd, _index_lock(registry_fd, ".admit.lock", 0):
+                index = _read_index(registry_fd, run_id)
+                index.update(durable_dir=str(durable_path), durable_dev=str(info.st_dev), durable_ino=str(info.st_ino))
                 _atomic_json(registry_fd, f"{run_id}.json", index)
 
     def _update(self, **changes):

@@ -365,6 +365,116 @@ class LiveStateTests(RegistryFixture, CodexTestCase):
         with self.assertRaises(OSError):
             live_state.open_attempt_file(index, "live.json")
 
+    def test_reader_accepts_only_darwin_device_minor_drift_with_matching_inode(self):
+        self._consult_in_process()
+        index_path, = self.index_paths()
+        index, live = self.run_bundle()
+        device = int(index["attempt_dev"])
+        major, minor = os.major(device), os.minor(device)
+        drift = str(os.makedev(major, minor ^ 1))
+        drifted = dict(index, attempt_dev=drift)
+        index_path.write_text(json.dumps(drifted), encoding="utf-8")
+        with mock.patch.object(sys, "platform", "darwin"):
+            with os.fdopen(live_state.open_attempt_file(drifted, "live.json"), encoding="utf-8") as stream:
+                self.assertEqual(json.load(stream), live)
+            public, = live_state.list_runs(self.registry, scope="all")["runs"]
+            self.assertEqual(public["run_id"], index["run_id"])
+
+        for platform, row in (
+            ("darwin", dict(index, attempt_dev=str(os.makedev(major ^ 1, minor)))),
+            ("darwin", dict(drifted, attempt_ino=str(int(index["attempt_ino"]) + 1))),
+            ("darwin", dict(index, attempt_dev="invalid")),
+            ("darwin", dict(index, attempt_dev=str(1 << 100))),
+            ("darwin", dict(index, attempt_dev=device)),
+            ("darwin", dict(index, attempt_ino=int(index["attempt_ino"]))),
+            ("linux", drifted),
+        ):
+            with self.subTest(platform=platform, row=row), mock.patch.object(sys, "platform", platform):
+                with self.assertRaisesRegex(PermissionError, "Attempt directory identity changed"):
+                    live_state.open_attempt_file(row, "live.json")
+        for key in ("attempt_dev", "attempt_ino"):
+            incomplete = dict(index)
+            del incomplete[key]
+            with self.subTest(key=key), self.assertRaises(KeyError):
+                live_state.open_attempt_file(incomplete, "live.json")
+
+    def test_reader_uses_durable_directory_only_when_primary_directory_is_missing(self):
+        self._consult_in_process()
+        index, live = self.run_bundle()
+        attempt = Path(index["attempt_dir"])
+        durable = Path(index["durable_dir"])
+        original = attempt.with_name("original-attempt")
+        attempt.rename(original)
+        with os.fdopen(live_state.open_attempt_file(index, "live.json"), encoding="utf-8") as stream:
+            self.assertEqual(json.load(stream), live)
+        for key, value in (("durable_dir", "relative"), ("durable_dir", None),
+                           ("durable_dev", 1), ("durable_ino", None)):
+            with self.subTest(key=key, value=value), self.assertRaises(FileNotFoundError):
+                live_state.open_attempt_file(dict(index, **{key: value}), "live.json")
+        durable.chmod(0o750)
+        with self.assertRaises(PermissionError):
+            live_state.open_attempt_file(index, "live.json")
+        durable.chmod(0o700)
+        with self.assertRaises(PermissionError):
+            live_state.open_attempt_file(dict(index, durable_ino="0"), "live.json")
+
+        attempt.symlink_to(original, target_is_directory=True)
+        with self.assertRaises(OSError):
+            live_state.open_attempt_file(index, "live.json")
+        attempt.unlink()
+        os.mkfifo(attempt, 0o600)
+        with self.assertRaises(NotADirectoryError):
+            live_state.open_attempt_file(index, "live.json")
+        attempt.unlink()
+        attempt.mkdir(mode=0o700)
+        with self.assertRaisesRegex(PermissionError, "Attempt directory identity changed"):
+            live_state.open_attempt_file(index, "live.json")
+        attempt.rmdir()
+        original.rename(attempt)
+        attempt.chmod(0o750)
+        with self.assertRaises(PermissionError):
+            live_state.open_attempt_file(index, "live.json")
+        attempt.chmod(0o700)
+
+        artifact = attempt / "live.json"
+        artifact.unlink()
+        with self.assertRaises(FileNotFoundError):
+            live_state.open_attempt_file(index, "live.json")
+        artifact.symlink_to(durable / artifact.name)
+        with self.assertRaises(OSError):
+            live_state.open_attempt_file(index, "live.json")
+        artifact.unlink()
+        os.mkfifo(artifact, 0o600)
+        with self.assertRaises(PermissionError):
+            live_state.open_attempt_file(index, "live.json")
+
+    def test_gc_removes_vanished_index_entries_and_preserves_other_entries(self):
+        self._consult_in_process()
+        index, _ = self.run_bundle()
+        attempt = Path(index["attempt_dir"])
+        active_dir = self.temp / "active-attempt"
+        active_dir.mkdir(mode=0o700)
+        with mock.patch.object(live_state.process_identity, "read_process_start", return_value="active"):
+            active = self.start_tracker(active_dir)
+            attempt.rename(attempt.with_name("original-attempt"))
+            primary_only = {key: value for key, value in index.items() if not key.startswith("durable_")}
+            rows = (
+                primary_only,
+                dict(index, durable_dir=str(self.temp / "vanished-durable")),
+                {},
+                dict(index, durable_ino="0"),
+            )
+            for n, row in enumerate(rows, 1):
+                run_id = f"{n:032x}"
+                if row:
+                    row["run_id"] = run_id
+                (self.registry / f"{run_id}.json").write_text(json.dumps(row), encoding="utf-8")
+            live_state.gc_index(self.registry)
+
+        self.assertEqual({path.stem for path in self.index_paths()}, {
+            index["run_id"], active.record["run_id"], f"{3:032x}", f"{4:032x}",
+        })
+
     def test_gc_retains_recent_terminal_and_active_entries_and_only_unlinks_index_files(self):
         self._consult_in_process()
         index, live = self.run_bundle()
