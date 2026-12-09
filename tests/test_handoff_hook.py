@@ -23,7 +23,8 @@ from codex_orch.read_guard import RESEARCH_ROUTING
 class HookTests(HandoffFixture):
     def noise_plan(self, tokens=80000, *, remote=0, reads=0, subagent=None):
         calls = [tool_call("run_command", CommandLine=json.dumps("ssh host")) for _ in range(remote)]
-        calls.extend(tool_call("read_file", Path=f"/workspace/item-{index}") for index in range(reads))
+        calls.extend(tool_call("read_file", Path=f"/workspace/item-{index}", StartLine=1, EndLine=150)
+                     for index in range(reads))
         if subagent:
             calls.append(tool_call("invoke_subagent", TypeName=json.dumps(subagent)))
         return planner(tokens, calls=calls)
@@ -63,23 +64,19 @@ class HookTests(HandoffFixture):
         for fragment in ("已达接力跳数上限", "/compact", *fragments):
             self.assertIn(fragment, message)
 
-    def test_compliant_read_slices_suppress_both_nudges_until_cumulative_threshold(self):
+    def test_small_read_slices_suppress_both_nudges(self):
         def slices(count, distinct, length=50):
-            return [tool_call("view_file", file_path=f"/project/file-{index % distinct}", limit=length)
+            return [tool_call("view_file", file_path=f"/project/file-{index % distinct}",
+                              StartLine=1, EndLine=length)
                     for index in range(count)]
 
         self.assertEqual(self.hook_with_transcript(planner(80000, calls=slices(6, 6))), {})
+        for length in (10, 50):
+            with self.subTest(length=length):
+                self.assertEqual(self.hook_with_transcript(planner(80000, calls=slices(8, 8, length))), {})
         self.write_transcript(planner(80000, calls=slices(16, 6)))
         self.save_state(checkpoint_epoch=0, fired_nudges=["read_noise"], read_noise_l1_reads=8)
         self.assertEqual(self.hook(), {})
-        for calls in (slices(8, 8), slices(8, 1, 200)):
-            self.save_state()
-            self.write_transcript(planner(80000, calls=calls))
-            message = self.message(self.hook())["systemMessage"]
-            self.assertIn("read_noise]", message)
-            self.assertIn("若现有证据已足够回答，请直接作答；否则请减少累计和跨文件直接读取", message)
-            self.assertIn("rg -n -A 20", message)
-            self.assertNotIn("整文件 read_file", message)
 
     def test_ls_rpc_backoff_is_address_scoped_and_cleared_on_success(self):
         self.write_transcript(planner(100))
@@ -144,25 +141,35 @@ class HookTests(HandoffFixture):
                 self.assertEqual(self.state()["checkpoint_epoch"], int(case != "count"))
 
     def test_read_noise_requires_both_thresholds_and_skips_existing_research(self):
-        for plan in (self.noise_plan(30719, reads=8), self.noise_plan(reads=7),
+        below_count = self.noise_plan(reads=7)
+        below_count["tool_calls"][0]["args"]["EndLine"] = 201
+        for plan in (self.noise_plan(30719, reads=8), self.noise_plan(reads=7), below_count,
                      self.noise_plan(reads=8, subagent="Research")):
             self.assertEqual(self.hook_with_transcript(plan), {})
         self.write_transcript(self.noise_plan(reads=8, subagent="Research"),
                               checkpoint(2), self.noise_plan(reads=8))
         self.assert_nudge(self.hook(), "read_noise", "8 次", "80,000 tokens", "research",
-                          "8 次未限定范围", "若现有证据已足够回答，请直接作答；否则请停止继续整文件 read_file",
-                          "rg -n -A 20")
+                          "若现有证据已足够回答，请直接作答；否则请减少累计和跨文件直接读取", "rg -n -A 20")
         self.assertEqual(self.hook(), {})
         self.assertEqual(self.state()["fired_nudges"], ["read_noise"])
 
     def test_read_noise_reports_accumulated_pressure_for_bounded_reads(self):
-        calls = [tool_call("read_file", Path=f"/workspace/item-{index}", StartLine=1, EndLine=10)
-                 for index in range(8)]
-        result = self.hook_with_transcript(planner(80000, calls=calls))
-        self.assert_nudge(result, "read_noise", "当前上下文已直接读取 8 次文件", "80,000 tokens",
-                          "若现有证据已足够回答，请直接作答；否则请减少累计和跨文件直接读取", "rg -n -A 20",
-                          "ag-peek", "仅在确需跨多个文件广泛查证时委派 research 子代理")
-        self.assertNotIn("StartLine/EndLine", self.message(result)["systemMessage"])
+        for case, plan in (
+            ("cumulative bytes", self.noise_plan(reads=8)),
+            ("over 200 lines", planner(80000, calls=[
+                tool_call("read_file", Path=f"/workspace/item-{index}", StartLine=1,
+                          EndLine=201 if index == 0 else 10)
+                for index in range(8)
+            ])),
+        ):
+            with self.subTest(case=case):
+                self.save_state()
+                result = self.hook_with_transcript(plan)
+                self.assert_nudge(result, "read_noise", "当前上下文已直接读取 8 次文件", "80,000 tokens",
+                                  "请减少累计和跨文件直接读取", "rg -n -A 20", "ag-peek", RESEARCH_ROUTING)
+                message = self.message(result)["systemMessage"]
+                for fragment in ("StartLine/EndLine", "整文件 read_file", "单步激增", "未限定范围"):
+                    self.assertNotIn(fragment, message)
 
     def test_read_noise_prioritizes_targeted_extraction(self):
         for nudge, reads in (("read_noise", 8), ("read_noise_l2", 16)):
@@ -191,26 +198,37 @@ class HookTests(HandoffFixture):
                     else:
                         self.assertEqual(result, {})
 
-    def test_read_noise_spike_requires_previous_counted_read(self):
+    def test_read_noise_stays_silent_after_command_spikes_and_denied_reads(self):
+        command = tool_call("run_command", CommandLine=json.dumps("cat command-output.txt"))
+        paths = [self.workspace / f"small-{lines}.txt" for lines in (23, 38)]
+        for path, lines in zip(paths, (23, 38)):
+            path.write_text("short line\n" * lines, encoding="utf-8")
+        reads = [tool_call("read_file", Path=str(path)) for path in paths]
+        pair_size = sum(path.stat().st_size for path in paths)
+        for calls in ([], reads, reads * 4):
+            with self.subTest(reads=len(calls)):
+                self.assertEqual(self.hook_with_transcript(
+                    planner(1000, calls=[*calls, command]), planner(37771, index=2),
+                ), {})
+                read = self.read_telemetry()
+                self.assertEqual(read.last_turn_delta_tokens, 36771)
+                self.assertEqual(read.last_turn_had_read_file, bool(calls))
+                self.assertEqual(read.read_file_count, len(calls))
+                self.assertEqual(read.read_file_unbounded_count, len(calls))
+                self.assertEqual(read.read_file_over_200_count, 0)
+                self.assertEqual(read.read_file_est_bytes, pair_size * (len(calls) // 2))
+        self.assertEqual(self.hook_with_transcript(self.noise_plan(1000, reads=1), planner(25999)), {})
+
         denied = (
             planner(1000, index=10, calls=[tool_call("read_file", Path="/workspace/data.txt", StartLine=1, EndLine=500)]),
             tool_result("ERROR", index=11, error="tool call denied by pre-tool hook: codex-read-guard"),
             planner(31000, index=12),
         )
-        for case, rows in (
-            ("no read", (planner(1000), planner(26000))),
-            ("below spike", (self.noise_plan(1000, reads=1), planner(25999))),
-            ("denied", denied),
-        ):
-            with self.subTest(case=case):
-                self.assertEqual(self.hook_with_transcript(*rows), {})
-                if case == "denied":
-                    read = self.read_telemetry()
-                    self.assertEqual((read.read_file_count, read.reads_since_last_research, read.read_file_est_bytes,
-                                      read.last_turn_delta_tokens, read.last_turn_had_read_file),
-                                     (0, 0, 0, 30000, False))
-        self.assert_nudge(self.hook_with_transcript(self.noise_plan(1000, reads=1), planner(26000)),
-                          "read_noise", "单步激增 +25,000 tokens", "1 次")
+        self.assertEqual(self.hook_with_transcript(*denied), {})
+        read = self.read_telemetry()
+        self.assertEqual((read.read_file_count, read.reads_since_last_research, read.read_file_est_bytes,
+                          read.last_turn_delta_tokens, read.last_turn_had_read_file),
+                         (0, 0, 0, 30000, False))
 
     def test_read_noise_l2_rearms_and_reports_effective_soft_budget(self):
         for case, tokens, budget, counts in (
@@ -450,7 +468,7 @@ class HookTests(HandoffFixture):
         self.environ.pop("ANTIGRAVITY_CSRF_TOKEN")
         self.environ["CODEX_HANDOFF_MODE"] = "auto"
         cases = (
-            ("read_noise", "PreInvocation", self.noise_plan(reads=12)),
+            ("read_noise", "PreInvocation", self.noise_plan(reads=8)),
             ("remote_noise", "PreInvocation", self.noise_plan(remote=4)),
             ("hard", "PreInvocation", planner(170000)),
             ("fatigue", "PreInvocation", planner(100)),
@@ -568,7 +586,7 @@ class HookTests(HandoffFixture):
 
     def test_child_is_skipped_and_cached_using_conversation_service(self):
         calls = self.start_conversation_stub(root="different-root")
-        self.assertEqual(self.hook_with_transcript(self.noise_plan(170000, remote=10, reads=20)), {})
+        self.assertEqual(self.hook_with_transcript(self.noise_plan(170000, remote=10, reads=8)), {})
         self.assertNotIn("fired_nudges", self.state())
         self.assertIs(self.state()["is_root"], False)
         self.assertNotIn("last_seen_user_hash", self.state())

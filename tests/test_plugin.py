@@ -722,15 +722,15 @@ class AntigravityPluginTests(TempDirTestCase):
             alias.symlink_to(target)
             realpath = os.path.realpath
 
-            def resolve(path):
+            def resolve(path, *, strict=False):
                 if path in ("/tmp/codex-orchestrator", "/private/tmp/codex-orchestrator"):
                     return str(orchestrator)
-                return realpath(path)
+                return realpath(path, strict=strict)
 
             with mock.patch.object(read_guard.os.path, "realpath", side_effect=resolve), \
                  mock.patch.object(read_guard, "open", create=True) as open_guard:
                 for spelling in (target, alias):
-                    self.assertEqual(decision(spelling)["decision"], "allow")
+                    self.assertEqual(decision(spelling, {"CODEX_GUARD_STRICT_PAYLOAD": "1"})["decision"], "allow")
                 open_guard.assert_not_called()
 
     def test_delegate_guard_child_aliases_and_temp_override(self):

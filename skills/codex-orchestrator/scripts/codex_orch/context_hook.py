@@ -196,7 +196,7 @@ def _effective_mode(cfg: Mapping[str, object], state: Mapping[str, object]) -> s
 
 
 def _noise_notice(
-    nudge: str, telemetry: TranscriptTelemetry, assessment: ContextAssessment, *, hook_metadata: bool, read_spike: bool
+    nudge: str, telemetry: TranscriptTelemetry, assessment: ContextAssessment, *, hook_metadata: bool
 ) -> dict:
     if nudge == "remote_noise":
         status = (
@@ -205,16 +205,11 @@ def _noise_notice(
             '剩余 SSH、同步和轮询可交给 `remote-runner`（优先 Model="flash"）。'
         )
     elif nudge == "read_noise":
-        unbounded = (f"（其中 {telemetry.read_file_unbounded_count} 次未限定范围）"
-                     if telemetry.read_file_unbounded_count else "")
-        spike = f"单步激增 +{telemetry.last_turn_delta_tokens:,} tokens。" if read_spike else ""
-        advice = ("请停止继续整文件 read_file" if telemetry.read_file_unbounded_count
-                  else "请减少累计和跨文件直接读取")
         status = (
-            f"当前上下文已直接读取 {telemetry.read_file_count} 次文件{unbounded}，"
-            f"已使用 {assessment.active_tokens:,} tokens。{spike}"
-            f"若现有证据已足够回答，请直接作答；否则{advice}，优先用定向 rg（如 rg -n -A 20）或 ag-peek。"
-            f"{RESEARCH_ROUTING}"
+            f"当前上下文已直接读取 {telemetry.read_file_count} 次文件，"
+            f"已使用 {assessment.active_tokens:,} tokens。"
+            "若现有证据已足够回答，请直接作答；否则请减少累计和跨文件直接读取，"
+            f"优先用定向 rg（如 rg -n -A 20）或 ag-peek。{RESEARCH_ROUTING}"
         )
     elif nudge == "post_research_read_noise":
         status = (
@@ -307,12 +302,7 @@ def _pre_invocation(
     has_research = "research" in telemetry.invoked_subagents
     read_threshold = noise_cfg["read_file_threshold"]
     rearm_delta = noise_cfg["read_file_rearm_delta"]
-    read_spike = (telemetry.last_turn_had_read_file
-                  and telemetry.last_turn_delta_tokens >= noise_cfg["read_spike_tokens"])
-    substantial_reads = (
-        telemetry.read_file_unbounded_count > 0 or telemetry.read_file_over_200_count > 0
-        or telemetry.read_file_est_bytes >= 65536 or telemetry.read_file_distinct_count >= 8
-    )
+    substantial_reads = telemetry.read_file_over_200_count > 0 or telemetry.read_file_est_bytes >= 65536
     if (
         "remote_noise" not in fired_nudges and "remote-runner" not in telemetry.invoked_subagents
         and (telemetry.remote_cmd_count >= noise_cfg["remote_cmd_threshold"]
@@ -321,8 +311,7 @@ def _pre_invocation(
         nudge = "remote_noise"
     elif (
         substantial_reads and "read_noise" not in fired_nudges and not has_research
-        and ((telemetry.read_file_count >= read_threshold and assessment.active_tokens >= read_min_tokens)
-             or read_spike)
+        and telemetry.read_file_count >= read_threshold and assessment.active_tokens >= read_min_tokens
     ):
         nudge = "read_noise"
         state["read_noise_l1_reads"] = telemetry.read_file_count
@@ -340,7 +329,7 @@ def _pre_invocation(
     else:
         return {}
     state.update(checkpoint_epoch=epoch, fired_nudges=[*fired_nudges, nudge])
-    return _noise_notice(nudge, telemetry, assessment, hook_metadata=hook_metadata, read_spike=read_spike)
+    return _noise_notice(nudge, telemetry, assessment, hook_metadata=hook_metadata)
 
 
 

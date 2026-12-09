@@ -28,8 +28,10 @@ class AnalyticsCliTests(TempDirTestCase):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
 
-    def _run(self, root=None, *, format="json", expected=0, smoke=False):
+    def _run(self, root=None, *, format="json", expected=0, smoke=False, days=None):
         argv = ["--runs-dir", str(root or self.runs), "--format", format]
+        if days is not None:
+            argv.extend(["--days", str(days)])
         result = (subprocess.run([str(ROOT / "bin/codex-orch"), "analytics", *argv],
                                  capture_output=True, text=True, timeout=10)
                   if smoke else run_cli(analytics.main, argv))
@@ -50,6 +52,19 @@ class AnalyticsCliTests(TempDirTestCase):
         report = self._run()
         self.assertEqual(report["total_attempts"], 2)
         self.assertEqual(report["overall"]["completed"], 1)
+        now = 1_800_000_000
+        for directory, mtime in (
+            (attempt, now - 86401),
+            (run / "attempts/attempt-002", now - 1),
+            (run, now - 1),
+            (self.runs / "alias-by-id", now - 1),
+            (self.runs / "alias-by-path", now - 1),
+        ):
+            os.utime(directory / "summary.json", (mtime, mtime))
+        with mock.patch.object(analytics.time, "time", return_value=now):
+            recent = self._run(days=1)
+        self.assertEqual(recent["total_attempts"], 1)
+        self.assertEqual(recent["overall"]["status_counts"], {"verifier_failed": 1})
 
     def test_default_scan_merges_receipts_and_explicit_scan_stays_isolated(self):
         plugin_data = self.temp / "plugin-data"
@@ -72,6 +87,60 @@ class AnalyticsCliTests(TempDirTestCase):
             default = run_cli(analytics.main, ["--format", "json"])
             self.assertEqual(default.returncode, 0, default.stderr)
             self.assertEqual(json.loads(default.stdout)["total_attempts"], 2)
+
+    def test_default_window_uses_durable_receipt_mtime_after_deduplication(self):
+        now = 1_800_000_000
+        plugin_data = self.temp / "plugin-data"
+        durable = plugin_data / "runs/run/attempts/attempt-001"
+        alias = self.runs / "alias"
+        original = {"status": "ok", "invocation_id": "canonical-id"}
+        for directory, summary, mtime in (
+            (durable, original, now - 86401),
+            (alias, original, now - 1),
+            (self.runs / "recent", {"status": "verifier_failed"}, now - 1),
+        ):
+            self._write(directory, summary)
+            os.utime(directory / "summary.json", (mtime, mtime))
+        with mock.patch.dict(os.environ, {"CODEX_ORCH_PLUGIN_DATA": str(plugin_data)}), \
+                mock.patch.object(analytics, "RUNS_DIR", self.runs), \
+                mock.patch.object(analytics.time, "time", return_value=now):
+            default = run_cli(analytics.main, ["--format", "json"])
+            recent = run_cli(analytics.main, ["--format", "json", "--days", "1"])
+            self.assertEqual(self._run(days=1)["total_attempts"], 2)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(json.loads(default.stdout)["total_attempts"], 2)
+        self.assertEqual(recent.returncode, 0, recent.stderr)
+        report = json.loads(recent.stdout)
+        self.assert_fields(report, days=1, total_attempts=1)
+        self.assertEqual(report["overall"]["status_counts"], {"verifier_failed": 1})
+
+    def test_days_filters_by_summary_mtime_including_the_cutoff(self):
+        now = 1_800_000_000
+        for status, age in (("ok", 86400), ("failed", 86401), ("verifier_failed", 1)):
+            directory = self.runs / status
+            self._write(directory, {"status": status, "started_at": "2000-01-01T00:00:00Z"})
+            os.utime(directory / "summary.json", (now - age, now - age))
+        with mock.patch.object(analytics.time, "time", return_value=now):
+            recent = self._run(days=1)
+            self.assert_fields(recent, days=1, total_attempts=2)
+            self.assertEqual(recent["overall"]["status_counts"], {"ok": 1, "verifier_failed": 1})
+            self.assertEqual(self._run(days=2)["total_attempts"], 3)
+            self.assert_fields(self._run(days=10**309), days=10**309, total_attempts=3)
+            self.assertIn("Window: last 1*24h (by summary.json mtime)", self._run(format="table", days=1))
+
+    def test_days_requires_a_positive_integer(self):
+        for value in ("0", "-1", "abc"):
+            with self.subTest(value=value):
+                result = run_cli(analytics.main, ["--days", value])
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("must be a positive integer", result.stderr)
+        for value in (0, -1, "1", True, 1.5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                analytics._report(self.runs, days=value)
+        help_result = run_cli(analytics.main, ["--help"])
+        self.assertEqual(help_result.returncode, 0)
+        self.assertIn("receipt write time (summary.json mtime, last N*24 hours)",
+                      " ".join(help_result.stdout.split()))
 
     def test_falls_back_to_legacy_or_unreadable_attempts(self):
         self._write(self.runs / "legacy", {"status": "ok"})
@@ -114,6 +183,8 @@ class AnalyticsCliTests(TempDirTestCase):
                                           "tdd": {"green_ok": True}})
         self._write(self.runs / "unknown-green", {**resume, "status": "ok", "tdd": {}})
         report = self._run()
+        self.assertEqual(set(report), {"routing_basis", "total_attempts", "overall", "groups",
+                                       "skipped_files", "symlink_skips"})
         self.assertEqual(report["routing_basis"], "recorded_request")
         self.assertEqual([group["mode"] for group in report["groups"]], ["resume", "implement"])
         self.assertEqual(report["overall"]["completion_rate"], 4 / 5)
@@ -126,6 +197,35 @@ class AnalyticsCliTests(TempDirTestCase):
         table = self._run(format="table")
         self.assertIn("2/3 (66.7%)", table)
         self.assertIn("1/3 (33.3%)", table)
+        self.assertNotIn("Window:", table)
+
+    def test_status_counts_cover_all_attempts_and_table_shows_non_ok_counts(self):
+        for index, (mode, status) in enumerate((
+            ("resume", "ok"), ("resume", "failed"), ("resume", "failed"),
+            ("resume", "verifier_failed"), ("resume", "other\nstatus"),
+            ("implement", "ok"), ("implement", "ok"), ("review", "verifier_failed"),
+        )):
+            self._write(self.runs / f"run-{index}", {"mode": mode, "status": status})
+        report = self._run()
+        groups = {group["mode"]: group for group in report["groups"]}
+        expected = {
+            "Overall": {"ok": 3, "failed": 2, "verifier_failed": 2, "other\nstatus": 1},
+            "resume": {"failed": 2, "ok": 1, "other\nstatus": 1, "verifier_failed": 1},
+            "implement": {"ok": 2},
+            "review": {"verifier_failed": 1},
+        }
+        for name, metrics in {"Overall": report["overall"], **groups}.items():
+            counts = metrics["status_counts"]
+            self.assertEqual(list(counts.items()), list(expected[name].items()))
+            self.assertEqual(sum(counts.values()), metrics["attempts"])
+        header, _, *rows = self._run(format="table").splitlines()
+        self.assertTrue(header.endswith("Non-ok"), header)
+        self.assertEqual([(row.split()[0], row[header.index("Non-ok"):]) for row in rows[:4]], [
+            ("Overall", "failed=2, verifier_failed=2, other\\nstatus=1"),
+            ("resume", "failed=2, other\\nstatus=1, verifier_failed=1"),
+            ("implement", "-"),
+            ("review", "verifier_failed=1"),
+        ])
 
     def test_usage_excludes_unknown_counts_and_preserves_legacy_zero(self):
         for name, record in (
@@ -195,6 +295,8 @@ class AnalyticsCliTests(TempDirTestCase):
                 report = self._run(root)
                 self.assert_fields(report, total_attempts=0, skipped_files=0, symlink_skips=0, groups=[])
                 self.assertIsNone(report["overall"]["completion_rate"])
+                self.assertEqual(report["overall"]["status_counts"], {})
+                self.assertEqual(sum(report["overall"]["status_counts"].values()), report["overall"]["attempts"])
                 self.assertIn("0/0 (-)", self._run(root, format="table"))
         self.assertEqual(list(self.runs.iterdir()), [])
         self.assertEqual(self._run(smoke=True), self._run())

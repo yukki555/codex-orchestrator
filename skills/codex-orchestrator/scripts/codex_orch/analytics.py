@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import sys
+import time
 from collections import defaultdict
 from fractions import Fraction
 from pathlib import Path
@@ -25,7 +26,7 @@ ATTEMPT_NAME = re.compile(r"attempt-[0-9]{3,}")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
-def _read_summary(directory_fd: int) -> dict:
+def _read_summary(directory_fd: int) -> tuple[dict, float]:
     name = "summary.json"
     if not stat.S_ISREG(os.lstat(name, dir_fd=directory_fd).st_mode):
         raise ValueError("summary must be a regular file")
@@ -40,7 +41,7 @@ def _read_summary(directory_fd: int) -> dict:
     summary = json.loads(raw)
     if not isinstance(summary, dict):
         raise ValueError("summary must be an object")
-    return summary
+    return summary, info.st_mtime
 
 
 def _terminal(summary: dict) -> bool:
@@ -59,7 +60,7 @@ def _summary_identity(summary: dict, attempt_path: Path | None = None) -> set[tu
     return keys
 
 
-def _scan(root: Path, *, exclude: tuple[str, ...] = ()) -> tuple[list[dict], int, int]:
+def _scan(root: Path, *, exclude: tuple[str, ...] = ()) -> tuple[list[tuple[dict, float]], int, int]:
     root = root.absolute()
     attempts = []
     aliases = {}
@@ -80,17 +81,17 @@ def _scan(root: Path, *, exclude: tuple[str, ...] = ()) -> tuple[list[dict], int
                     continue
                 if name == "summary.json" and not attempt_container:
                     try:
-                        summary = _read_summary(directory_fd)
+                        summary, mtime = _read_summary(directory_fd)
                     except (OSError, ValueError, RecursionError):
                         skipped_files += 1
                         continue
                     if canonical:
                         canonical_runs.add(parts[:-2])
                         if _terminal(summary):
-                            attempts.append(summary)
+                            attempts.append((summary, mtime))
                             canonical_keys.update(_summary_identity(summary, root.joinpath(*parts)))
                     elif _terminal(summary):
-                        aliases[parts] = summary
+                        aliases[parts] = summary, mtime
                 elif (not canonical and len(parts) < MAX_DEPTH
                       and (not attempt_container or ATTEMPT_NAME.fullmatch(name))
                       and entry.is_dir(follow_symlinks=False)):
@@ -115,13 +116,13 @@ def _scan(root: Path, *, exclude: tuple[str, ...] = ()) -> tuple[list[dict], int
     finally:
         os.close(root_fd)
 
-    for run, summary in aliases.items():
+    for run, (summary, mtime) in aliases.items():
         if run not in canonical_runs and canonical_keys.isdisjoint(_summary_identity(summary)):
-            attempts.append(summary)
+            attempts.append((summary, mtime))
     return attempts, skipped_files, symlink_skips
 
 
-def _deduplicate(attempts: list[dict]) -> list[dict]:
+def _deduplicate(attempts: list[tuple[dict, float]]) -> list[tuple[dict, float]]:
     def fallback(summary: dict) -> tuple[str, str | int | float | None] | None:
         path = summary.get("attempt_dir")
         started = summary.get("started_at")
@@ -131,23 +132,25 @@ def _deduplicate(attempts: list[dict]) -> list[dict]:
 
     identified, unidentified = {}, []
     seen_locations = set()
-    for summary in attempts:
+    for record in attempts:
+        summary, _ = record
         invocation_id = summary.get("invocation_id")
         if isinstance(invocation_id, str) and invocation_id:
-            identified.setdefault(invocation_id, summary)
+            identified.setdefault(invocation_id, record)
             seen_locations.add(fallback(summary))
         else:
-            unidentified.append(summary)
+            unidentified.append(record)
     unique = list(identified.values())
-    for summary in unidentified:
+    for record in unidentified:
+        summary, _ = record
         key = fallback(summary)
         if key is None or key not in seen_locations:
-            unique.append(summary)
+            unique.append(record)
             seen_locations.add(key)
     return unique
 
 
-def _scan_default() -> tuple[list[dict], int, int]:
+def _scan_default() -> tuple[list[tuple[dict, float]], int, int]:
     roots = []
     try:
         durable = env.plugin_data_dir() / "runs"
@@ -203,9 +206,12 @@ def _boolean(*values: object) -> bool | None:
 
 def _metrics(attempts: list[dict]) -> dict:
     completed = resumes = verified_attempts = verified_passed = tdd_attempts = tdd_passed = 0
+    status_counts: dict[str, int] = {}
     durations, uncached = [], []
     for attempt in attempts:
-        ok = attempt["status"] == "ok"
+        status = attempt["status"]
+        status_counts[status] = status_counts.get(status, 0) + 1
+        ok = status == "ok"
         completed += ok
         resumes += attempt.get("mode") == "resume"
         verification = _object(attempt.get("verification"))
@@ -234,6 +240,7 @@ def _metrics(attempts: list[dict]) -> dict:
 
     return {
         "attempts": len(attempts),
+        "status_counts": dict(sorted(status_counts.items(), key=lambda item: (-item[1], item[0]))),
         "completed": completed,
         "completion_rate": _rate(completed, len(attempts)),
         "resumes": resumes,
@@ -254,15 +261,22 @@ def _group_value(value: object) -> str:
     return value if isinstance(value, str) and value.strip() else "unknown"
 
 
-def _report(root: Path | None) -> dict:
-    attempts, skipped_files, symlink_skips = _scan(root) if root is not None else _scan_default()
+def _report(root: Path | None, *, days: int | None = None) -> dict:
+    if days is not None and (type(days) is not int or days <= 0):
+        raise ValueError("days must be a positive integer")
+    records, skipped_files, symlink_skips = _scan(root) if root is not None else _scan_default()
+    try:
+        cutoff = time.time() - days * 86400 if days is not None else None
+    except OverflowError:
+        cutoff = -math.inf
+    attempts = [summary for summary, mtime in records if cutoff is None or mtime >= cutoff]
     grouped = defaultdict(list)
     for attempt in attempts:
         key = tuple(_group_value(attempt.get(field)) for field in ("mode", "model", "effort"))
         grouped[key].append(attempt)
     groups = [dict(mode=mode, model=model, effort=effort, **_metrics(grouped[mode, model, effort]))
               for mode, model, effort in sorted(grouped, key=lambda key: (-len(grouped[key]), *key))]
-    return {
+    report = {
         "routing_basis": "recorded_request",
         "total_attempts": len(attempts),
         "overall": _metrics(attempts),
@@ -270,6 +284,9 @@ def _report(root: Path | None) -> dict:
         "skipped_files": skipped_files,
         "symlink_skips": symlink_skips,
     }
+    if days is not None:
+        report["days"] = days
+    return report
 
 
 def _print_table(report: dict) -> None:
@@ -282,23 +299,38 @@ def _print_table(report: dict) -> None:
         return f"{value:.{places}f}" if isinstance(value, float) else str(value)
 
     rows = [("Mode", "Model", "Effort", "Attempts", "Completed", "Resumes", "Verified",
-             "TDD", "Avg s (n)", "Avg uncached (n)")]
+             "TDD", "Avg s (n)", "Avg uncached (n)", "Non-ok")]
     for item in [report["overall"], *report["groups"]]:
         labels = tuple(ascii(item[field])[1:-1] for field in ("mode", "model", "effort")) if "mode" in item else (
             "Overall", "-", "-")
+        non_ok = ", ".join(f"{ascii(status)[1:-1]}={count}"
+                           for status, count in item["status_counts"].items() if status != "ok") or "-"
         rows.append((*labels, str(item["attempts"]), f"{item['completed']} ({rate(item['completion_rate'])})",
                      str(item["resumes"]),
                      f"{item['verified_passed']}/{item['verified_attempts']} ({rate(item['verification_pass_rate'])})",
                      f"{item['tdd_passed']}/{item['tdd_attempts']} ({rate(item['tdd_pass_rate'])})",
                      f"{average(item['avg_duration_s'], 3)} ({item['duration_samples']})",
-                     f"{average(item['avg_uncached_input_tokens'], 1)} ({item['uncached_input_samples']})"))
+                     f"{average(item['avg_uncached_input_tokens'], 1)} ({item['uncached_input_samples']})",
+                     non_ok))
     widths = [max(map(len, column)) for column in zip(*rows)]
     print("  ".join(heading.ljust(width) for heading, width in zip(rows[0], widths)).rstrip())
     print("  ".join("-" * width for width in widths))
     for row in rows[1:]:
         print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
     print(f"Skipped summaries: {report['skipped_files']} | Symlink skips: {report['symlink_skips']}")
+    if report.get("days") is not None:
+        print(f"Window: last {report['days']}*24h (by summary.json mtime)")
     print("Model and effort come from the recorded request.")
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -306,9 +338,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs-dir", type=Path,
                         help=f"scan only this directory (default: plugin data receipts and {RUNS_DIR})")
     parser.add_argument("--format", choices=("table", "json"), default="table", help="output format (default: table)")
+    parser.add_argument("--days", type=_positive_int, metavar="N",
+                        help="filter by receipt write time (summary.json mtime, last N*24 hours)")
     args = parser.parse_args(argv)
     try:
-        report = _report(args.runs_dir)
+        report = _report(args.runs_dir, days=args.days)
     except (OSError, ValueError) as exc:
         print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 2
