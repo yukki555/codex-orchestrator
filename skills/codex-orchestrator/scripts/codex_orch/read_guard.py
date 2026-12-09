@@ -12,10 +12,7 @@ from .context_telemetry import _read_line_arg, _read_path, is_child_payload
 from .host_adapter import READ_TOOLS, MalformedToolPayload, guard_payload_error, normalize_tool_payload
 
 RESEARCH_ROUTING = (
-    '确定性事实、符号或测试查询用定向 rg 或 invoke_subagent(TypeName="research", Model="flash")。'
-    "指定目标文件或符号，读取 <= 6 个片段（每段 <= 200 行），"
-    "只返回 <= 8 个 path:line 锚点和未解决的问题。"
-    '跨模块架构或状态流审计用 Model="inherit"，明确范围和停止条件。'
+    "仅在确需跨多个文件广泛查证时委派 research 子代理，并明确范围和停止条件。"
 )
 
 SKIP_READ_GUARD_RE = re.compile(
@@ -165,7 +162,7 @@ def evaluate_read_guard(payload, *, environ=None):
         if is_child_payload(payload):
             extraction = "用 ag-peek outline/symbol、rg 或简短的 python3 命令提取所需片段或统计摘要。"
         else:
-            extraction = f"用 rg 或简短的 python3 命令提取所需片段或统计摘要。{RESEARCH_ROUTING}"
+            extraction = f"用定向 rg 或 ag-peek 提取所需片段。{RESEARCH_ROUTING}"
         reason = (
             f"`{os.path.basename(path)}` 大小为 {size / 1024:.1f} KB{line_count}。{guidance}{extraction}"
             "确需全文时，可设置 CODEX_READ_GUARD=off，或由用户明确要求“全文读取”。"

@@ -194,6 +194,15 @@ def _integer(value):
     return value if type(value) is int else None
 
 
+def project_usage(usage):
+    usage = usage if isinstance(usage, dict) else {}
+    counts = {}
+    for key in _USAGE_KEYS:
+        value = _integer(usage.get(key))
+        counts[key] = value if value is not None and value >= 0 else None
+    return counts
+
+
 def _preview(value, max_bytes):
     return truncate_utf8(redact_untrusted_text(_text(value), mask_cli_args=True), max_bytes)
 
@@ -282,9 +291,7 @@ def _project(event):
     if event_type == "turn.started":
         return {"kind": "turn_started"}
     if event_type == "turn.completed":
-        usage = event.get("usage")
-        usage = usage if isinstance(usage, dict) else {}
-        return {"kind": "turn_completed", "usage": {key: _integer(usage.get(key)) for key in _USAGE_KEYS}}
+        return {"kind": "turn_completed", "usage": project_usage(event.get("usage"))}
     if event_type == "error" or event_type == "turn.failed":
         error = event.get("error")
         value = error.get("message") if isinstance(error, dict) else error
@@ -385,9 +392,15 @@ def _project_summary(record):
             projected["changed_files"] = _preview_list(patch["changed_files"], 100, 512)
         summary["patch"] = projected
     tokens = record.get("tokens")
+    usage_reported = record.get("usage_reported")
+    if type(usage_reported) is bool:
+        summary["usage_reported"] = usage_reported
     if isinstance(tokens, dict):
-        summary["tokens"] = {key: tokens[key] for key in ("input", "cached", "uncached_input", "output", "reasoning")
-                             if type(tokens.get(key)) is int}
+        summary["tokens"] = {
+            key: None if usage_reported is False else tokens[key]
+            for key in ("input", "cached", "cache_write", "uncached_input", "output", "reasoning")
+            if key in tokens and (tokens[key] is None or type(tokens[key]) is int)
+        }
     provenance = record.get("provenance")
     if isinstance(provenance, dict):
         summary["provenance"] = _project_provenance(provenance)

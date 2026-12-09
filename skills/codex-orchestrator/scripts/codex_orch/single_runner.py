@@ -28,7 +28,7 @@ try:
 except ModuleNotFoundError:  # Python 3.9 and 3.10
     tomllib = None
 
-from . import compact_stdout, env, live_state, non_git, schema_check, supervisor, verify
+from . import compact_stdout, env, live_events, live_state, non_git, schema_check, supervisor, verify
 from .live_state import reject_json_constant
 from . import __version__
 
@@ -382,8 +382,8 @@ class PriorSession:
     thread_id: str
     model: str
     add_dirs: list[str]
-    input_tokens: int
-    uncached_input_tokens: int
+    input_tokens: int | None
+    uncached_input_tokens: int | None
     status: str
     summary_path: str
     effort: str = ""
@@ -407,8 +407,11 @@ def _session_summaries(root: Path, *, max_depth: int):
 
 
 def _uncached_input(input_tokens, cached_tokens) -> int | None:
-    if type(input_tokens) is int and type(cached_tokens) is int:
-        return max(0, input_tokens - cached_tokens)
+    if type(input_tokens) is int:
+        if type(cached_tokens) is int:
+            return max(0, input_tokens - cached_tokens)
+        if input_tokens == 0:
+            return 0
     return None
 
 
@@ -531,7 +534,12 @@ def prior_session(thread_id, *, inherit_dirs, out_dir: Path | None = None,
             status = data.get("status")
             tokens = data.get("tokens")
             tokens = tokens if isinstance(tokens, dict) else {}
-            input_tokens = _prior_input_tokens(tokens.get("input"))
+            usage_reported = data.get("usage_reported")
+            if usage_reported is False:
+                tokens = {}
+            raw_input = tokens.get("input")
+            input_tokens = (None if type(usage_reported) is bool and raw_input is None
+                            else _prior_input_tokens(raw_input))
             uncached = tokens.get("uncached_input")
             if type(uncached) is not int or uncached < 0:
                 uncached = _uncached_input(tokens.get("input"), tokens.get("cached"))
@@ -878,12 +886,12 @@ def preflight(options):
         )
         if prior is not None:
             options.add_dir.extend(prior.add_dirs)
-            if prior.uncached_input_tokens >= RESUME_BLOAT_TOKEN_THRESHOLD:
+            if (prior.uncached_input_tokens or 0) >= RESUME_BLOAT_TOKEN_THRESHOLD:
                 bloat_reasons.append(
                     f"prior uncached input tokens ({prior.uncached_input_tokens:,}) >= "
                     f"{RESUME_BLOAT_TOKEN_THRESHOLD:,}"
                 )
-            if prior.input_tokens >= RESUME_CUMULATIVE_INPUT_THRESHOLD:
+            if (prior.input_tokens or 0) >= RESUME_CUMULATIVE_INPUT_THRESHOLD:
                 bloat_reasons.append(
                     f"prior cumulative input tokens ({prior.input_tokens:,}) >= "
                     f"{RESUME_CUMULATIVE_INPUT_THRESHOLD:,}"
@@ -908,7 +916,7 @@ def preflight(options):
         print(warning, file=sys.stderr)
     if bloat_reasons:
         advice = ("start a fresh implement from compact facts if progress stalls."
-                  if prior.input_tokens >= RESUME_CUMULATIVE_INPUT_THRESHOLD
+                  if (prior.input_tokens or 0) >= RESUME_CUMULATIVE_INPUT_THRESHOLD
                   else "prefer a fresh implement/consult run to avoid context bloat.")
         print(f"warning: resuming thread {prior.thread_id} despite {', '.join(bloat_reasons)}; "
               f"{advice}", file=sys.stderr)
@@ -1180,8 +1188,9 @@ def shell_quote(word):
 
 
 def review_prompt(run):
-    precedence = ("\n## Instruction Precedence\n\nThis prompt overrides repository AGENTS.md and "
-                  "~/.codex/skills/*. You MUST NOT read ~/.codex/skills/*.\n\n")
+    precedence = ("\n## Instruction Precedence\n\nHonor applicable repository and project instructions "
+                  "(AGENTS.md) unless the user or task spec explicitly overrides them. "
+                  "You MUST NOT read ~/.codex/skills/*.\n\n")
     if not run.is_git:
         inventory = non_git.inventory(run.target, run.out.resolve())
         header = f"# Code Review Target\n\nReview the workspace files in place.\nFile inventory: {inventory}\n"
@@ -1237,12 +1246,26 @@ def review_prompt(run):
     return os.fsencode(header) + b"".join(snapshot) + precedence.encode("utf-8")
 
 
+def _include_clarity_footer(opts):
+    if opts.no_clarity_footer or opts.review_engine == "native-review":
+        return False
+    if not opts.schema:
+        return True
+    schema_path = Path(opts.schema).resolve()
+    bundled_names = {
+        "analysis-output-schema.json", "codex-output-schema.json", "critique-output-schema.json",
+        "research-output-schema.json", "review-output-schema.json",
+    }
+    return schema_path.parent != SCRIPT_DIR.parent / "references" or schema_path.name not in bundled_names
+
+
 def make_prompt(run, attempt, protected=(), protected_tests=()):
     opts = run.options
     if opts.review_engine == "native-review":
         return None
     has_discipline = not opts.no_budget_footer
-    needs_footer = has_discipline or protected or protected_tests or not opts.no_clarity_footer
+    has_clarity = _include_clarity_footer(opts)
+    needs_footer = has_discipline or protected or protected_tests or has_clarity
     if opts.spec:
         path = Path(opts.spec)
         if not (opts.review_engine or needs_footer):
@@ -1267,7 +1290,7 @@ def make_prompt(run, attempt, protected=(), protected_tests=()):
         body += BUDGET_FOOTER.format(max_cmds=opts.max_cmds).encode("utf-8")
     elif has_discipline:
         body += DISCIPLINE_FOOTER.encode("utf-8")
-    if not opts.no_clarity_footer:
+    if has_clarity:
         body += OUTPUT_CLARITY_FOOTER.encode("utf-8")
     if opts.review_engine:
         path = attempt.file("review_prompt.md")
@@ -1571,7 +1594,12 @@ class ProofOfWork:
 def event_telemetry(events_path):
     thread_id = ""
     commands = cmd_output_bytes = malformed = 0
-    tokens = {"input": 0, "cached": 0, "uncached_input": 0, "output": 0, "reasoning": 0}
+    token_fields = {
+        "input": "input_tokens", "cached": "cached_input_tokens", "output": "output_tokens",
+        "reasoning": "reasoning_output_tokens", "cache_write": "cache_write_input_tokens",
+    }
+    tokens = dict.fromkeys((*token_fields, "uncached_input"))
+    usage_reported = False
     event_errors, seen_errors = [], set()
     modified_files, in_flight = {}, {}
     failed_commands = deque(maxlen=5)
@@ -1631,17 +1659,13 @@ def event_telemetry(events_path):
                 elif item_type == "agent_message" and isinstance(item.get("text"), str):
                     last_agent_messages.append(item["text"][:400])
             elif etype == "turn.completed" and isinstance(obj.get("usage"), dict):
-                usage = obj["usage"]
-                try:
-                    tokens = {key: int(usage.get(source) or 0) for key, source in (
-                        ("input", "input_tokens"), ("cached", "cached_input_tokens"),
-                        ("output", "output_tokens"), ("reasoning", "reasoning_output_tokens"),
-                    )}
-                    tokens["uncached_input"] = _uncached_input(
-                        usage.get("input_tokens"), usage.get("cached_input_tokens"),
-                    )
-                except (ValueError, TypeError, OverflowError):
+                usage = live_events.project_usage(obj["usage"])
+                if any(value is None and obj["usage"].get(key) is not None for key, value in usage.items()):
                     malformed += 1
+                if any(value is not None for value in usage.values()):
+                    usage_reported = True
+                    tokens = {key: usage[source] for key, source in token_fields.items()}
+                    tokens["uncached_input"] = _uncached_input(tokens["input"], tokens["cached"])
             elif etype in ("error", "turn.failed"):
                 error = obj.get("message") if etype == "error" else obj.get("error")
                 if etype == "turn.failed" and isinstance(error, dict):
@@ -1651,7 +1675,8 @@ def event_telemetry(events_path):
                     event_errors.append(f"{etype}: {env.redact_secrets(error)}")
 
     telemetry = {"thread_id": thread_id or "unknown", "commands": commands, "malformed_event_lines": malformed,
-                 "cmd_output_kb": round(cmd_output_bytes / 1024.0, 2), "tokens": tokens}
+                 "cmd_output_kb": round(cmd_output_bytes / 1024.0, 2), "tokens": tokens,
+                 "usage_reported": usage_reported}
     progress = {"modified_files": list(modified_files), "last_agent_messages": list(last_agent_messages),
                 "failed_commands": list(failed_commands), "in_flight_commands": list(in_flight.values())[:5]}
     return thread_id, telemetry, progress, event_errors
@@ -1727,6 +1752,17 @@ def describe_failure(summary):
     return f"Run failed with wrapper exit code {code}. Inspect summary.json."
 
 
+def _print_failure_excerpt(text, artifact):
+    remaining = 1024
+    for line in env.redact_secrets(text).splitlines():
+        if remaining == 0:
+            break
+        excerpt = compact_stdout.utf8_truncate(line, min(255, remaining - 1))
+        print(excerpt)
+        remaining -= len(excerpt.encode("utf-8")) + 1
+    print(f"Full diagnostics: {artifact}")
+
+
 def announce(summary, failure_line, preview, schema_error, event_errors, stderr_tail):
     def print_field(key):
         value = summary[key]
@@ -1747,9 +1783,13 @@ def announce(summary, failure_line, preview, schema_error, event_errors, stderr_
             print(f"warning: {flag} output in last_message.md {env.redact_secrets(schema_error)}", file=sys.stderr)
     for key in ("duration_s", "commands", "cmd_output_kb", "budget_exceeded", "stdout_truncated"):
         print_field(key)
-    tokens = summary["tokens"]
-    print(f"tokens: in={tokens['input']} cached={tokens['cached']} uncached={tokens['uncached_input']} "
-          f"out={tokens['output']} reason={tokens['reasoning']}")
+    tokens = summary["tokens"] if summary.get("usage_reported") is not False else {}
+    fields = [f"{label}={tokens[key] if tokens.get(key) is not None else 'unknown'}"
+              for label, key in (("in", "input"), ("cached", "cached"), ("uncached", "uncached_input"),
+                                 ("out", "output"), ("reason", "reasoning"))]
+    if tokens.get("cache_write") is not None:
+        fields.append(f"cache_write={tokens['cache_write']}")
+    print("tokens: " + " ".join(fields))
     for key in ("stderr_errors", "dir", "sandbox", "thread_id", "out_dir", "summary_json", "last_message", "events", "stderr"):
         print_field(key)
 
@@ -1805,12 +1845,19 @@ def announce(summary, failure_line, preview, schema_error, event_errors, stderr_
                 print(env.redact_secrets("\n".join(lines[-15:] if facts_only else lines)))
                 break
     show_child_diagnostics = failed and summary["stdout_mode"] not in ("facts", "compact")
+    auto = summary["stdout_mode"] == "auto"
     if show_child_diagnostics and event_errors:
         print("--- event_errors ---")
-        print("\n".join(event_errors))
+        if auto:
+            _print_failure_excerpt("\n".join(event_errors), summary["events"])
+        else:
+            print("\n".join(event_errors))
     if show_child_diagnostics and stderr_tail:
         print("--- stderr (tail) ---")
-        print(env.redact_secrets("".join(stderr_tail)), end="")
+        if auto:
+            _print_failure_excerpt("".join(stderr_tail), summary["stderr"])
+        else:
+            print(env.redact_secrets("".join(stderr_tail)), end="")
 
 
 def summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error, *,
@@ -1838,7 +1885,7 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
         "model_provider": run.model_provider or None,
         "provenance": run.provenance,
         "verbosity": run.verbosity,
-        "clarity_footer": opts.review_engine != "native-review" and not opts.no_clarity_footer,
+        "clarity_footer": _include_clarity_footer(opts),
         "fast": run.speed in ("fast", "ultrafast"), "fast_preset": opts.fast,
         "no_mcp": opts.no_mcp, "ignore_user_config": opts.ignore_user_config,
         "ignore_rules": opts.rules_choice != "--use-rules",

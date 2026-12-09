@@ -161,19 +161,19 @@ class HookTests(HandoffFixture):
         result = self.hook_with_transcript(planner(80000, calls=calls))
         self.assert_nudge(result, "read_noise", "当前上下文已直接读取 8 次文件", "80,000 tokens",
                           "若现有证据已足够回答，请直接作答；否则请减少累计和跨文件直接读取", "rg -n -A 20",
-                          'invoke_subagent(TypeName="research", Model="flash")',
-                          "每段 <= 200 行", 'Model="inherit"')
+                          "ag-peek", "仅在确需跨多个文件广泛查证时委派 research 子代理")
         self.assertNotIn("StartLine/EndLine", self.message(result)["systemMessage"])
 
-    def test_read_noise_routes_bounded_research(self):
+    def test_read_noise_prioritizes_targeted_extraction(self):
         for nudge, reads in (("read_noise", 8), ("read_noise_l2", 16)):
             result = self.hook_with_transcript(self.noise_plan(40000, reads=reads))
             self.assertEqual(list(result), ["injectSteps"])
             self.assert_nudge(
-                result, nudge, "定向 rg", 'invoke_subagent(TypeName="research", Model="flash")',
-                "目标文件或符号", "<= 6", "<= 200", "<= 8", "path:line", "未解决的问题",
-                'Model="inherit"', "跨模块架构或状态流审计", "范围和停止条件",
+                result, nudge, "定向 rg", "ag-peek", "仅在确需跨多个文件广泛查证时委派 research 子代理",
+                "范围和停止条件",
             )
+            message = self.message(result)["systemMessage"]
+            self.assertLess(message.index("定向 rg"), message.index(RESEARCH_ROUTING))
 
     def test_read_noise_model_relative_floor(self):
         for epoch, (model, floor) in enumerate(
@@ -214,7 +214,7 @@ class HookTests(HandoffFixture):
 
     def test_read_noise_l2_rearms_and_reports_effective_soft_budget(self):
         for case, tokens, budget, counts in (
-            ("ignored L1", 40000, "115,200 tokens soft budget", ("16 次", "40,000 tokens", "rg/python3")),
+            ("ignored L1", 40000, "115,200 tokens soft budget", ("16 次", "40,000 tokens", "定向 rg 或 ag-peek")),
             ("bundled cap", 160000, "290K soft budget", ("16 次",)),
         ):
             with self.subTest(case=case), mock.patch.object(

@@ -66,6 +66,20 @@ class LiveEventsTests(TempDirTestCase):
         self.assertFalse(second["has_more"])
         self.assertEqual(cache, {})
 
+    def test_completed_events_keep_unknown_usage_and_numeric_zero_distinct(self):
+        with self.events_file(b"".join(line(event) for event in (
+            {"type": "turn.started"},
+            {"type": "turn.failed", "error": {"message": "failure"}},
+            {"type": "turn.completed"},
+            {"type": "turn.completed", "usage": {"input_tokens": 0, "cache_write_input_tokens": 0}},
+        ))) as fd:
+            started, failed, missing, zero = self.page(fd)["events"]
+        self.assertNotIn("usage", started)
+        self.assertNotIn("usage", failed)
+        self.assertTrue(all(value is None for value in missing["usage"].values()))
+        self.assertEqual({key: value for key, value in zero["usage"].items() if value is not None},
+                         {"input_tokens": 0, "cache_write_input_tokens": 0})
+
     def test_command_events_keep_item_ids_and_completion_order(self):
         content = b"".join(line(event) for event in (
             {"type": "thread.started", "thread_id": "thread"}, {"type": "turn.started"},

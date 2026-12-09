@@ -3364,6 +3364,41 @@ run(async () => {
 });
 """)
 
+    def test_monitor_serializes_and_renders_unknown_usage_and_genuine_zero(self):
+        payloads = []
+        for number, record, expected in (
+            (1, {"usage_reported": False, "tokens": {"input": 0, "cached": None}},
+             {"usage_reported": False, "tokens": {"input": None, "cached": None}}),
+            (2, {"usage_reported": True, "tokens": {"input": 0, "cached": 0, "cache_write": 0}},
+             {"usage_reported": True, "tokens": {"input": 0, "cached": 0, "cache_write": 0}}),
+            (3, {"tokens": {"input": 0, "cached": 0}}, {"tokens": {"input": 0, "cached": 0}}),
+            (4, {"usage_reported": True, "tokens": {"input": None, "uncached_input": None, "output": 5}},
+             {"usage_reported": True, "tokens": {"input": None, "uncached_input": None, "output": 5}}),
+        ):
+            run_id, directory = self.add_run(number, phase="done")
+            (directory / "summary.json").write_text(json.dumps(record), encoding="utf-8")
+            payload, _ = self.json(f"/api/runs/{run_id}/artifacts", query={"scope": "all"})
+            self.assertEqual(payload["summary"], expected)
+            payloads.append(payload)
+
+        self.run_node_monitor("const payloads = " + json.dumps(payloads) + ";\n" + r"""
+run(async () => {
+  const page = boot(monitorUrl());
+  await settle();
+  const render = page.window.CodexMonitorRender.renderArtifacts;
+  const context = { run: {}, elapsed: "--:--", usage: { input_tokens: 30, cached_input_tokens: 20 } };
+  const [unknown, zero, legacy, partial] = payloads.map((payload) =>
+    render(payload, context).root.querySelectorAll("div").filter((node) => node.classList.contains("metric-card")));
+  assert.deepEqual(unknown.slice(0, 3).map((card) => card.querySelectorAll("strong")[0].textContent),
+    ["—", "—", "— / —"]);
+  assert.equal(zero[0].textContent, "输入与缓存0缓存写入 0");
+  assert.equal(zero[1].textContent, "未缓存输入0");
+  assert.equal(legacy[0].textContent, "输入与缓存0");
+  assert.deepEqual(partial.slice(0, 3).map((card) => card.querySelectorAll("strong")[0].textContent),
+    ["—", "—", "5 / —"]);
+});
+""")
+
     def test_shipped_monitor_tabs_safe_replies_and_artifacts(self):
         active_id, active = self.add_run(3)
         _, done = self.add_run(2, phase="done")

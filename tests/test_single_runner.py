@@ -455,6 +455,51 @@ class SingleRunnerTests(CodexTestCase):
                 self.assertFalse(resumed["resume_bloat_warning"])
                 self.assertEqual(resumed["prior_session"]["input_tokens"], 1_250_000)
 
+    def test_usage_receipt_distinguishes_missing_and_genuine_zero(self):
+        self._stub_action('''\
+            import json
+            import os
+            import sys
+
+            print(json.dumps({"type": "thread.started", "thread_id": f"usage-{artifacts.name}"}))
+            print(json.dumps({"type": "turn.started"}))
+            for event in json.loads(os.environ["TEST_CODEX_EVENTS"]):
+                print(json.dumps(event))
+            sys.exit(int(os.environ["TEST_CODEX_EXIT"]))
+        ''')
+        runs = self.temp / "usage-runs"
+        unknown = dict.fromkeys(("input", "cached", "cache_write", "uncached_input", "output", "reasoning"))
+        completed = {"type": "turn.completed", "usage": {"input_tokens": 0, "cache_write_input_tokens": 3}}
+        for name, events, exit_code, expected, stdout_tokens, malformed in (
+            ("failed", [{"type": "turn.failed", "error": {"message": "fixture error"}}], 1, unknown,
+             "in=unknown cached=unknown uncached=unknown out=unknown reason=unknown", 0),
+            ("empty", [{"type": "turn.completed", "usage": {}},
+                       {"type": "turn.completed", "usage": {"input_tokens": False}}], 0, unknown,
+             "in=unknown cached=unknown uncached=unknown out=unknown reason=unknown", 1),
+            ("zero", [completed, {"type": "turn.completed", "usage": {}}], 0,
+             {**unknown, "input": 0, "uncached_input": 0, "cache_write": 3},
+             "in=0 cached=unknown uncached=0 out=unknown reason=unknown cache_write=3", 0),
+        ):
+            with self.subTest(case=name):
+                self.out = runs / name
+                self.env.update(TEST_CODEX_EVENTS=json.dumps(events), TEST_CODEX_EXIT=str(exit_code))
+                result = self._consult_in_process("--stdout-mode", "facts", exit_code=exit_code)
+                self.assertIn(f"tokens: {stdout_tokens}\n", result.stdout)
+                summary = self._read_json(self.out / "summary.json")
+                _, telemetry, _, _ = single_runner.event_telemetry(Path(summary["events"]))
+                for record in (telemetry, summary):
+                    self.assert_fields(record, usage_reported=name == "zero", tokens=expected,
+                                       malformed_event_lines=malformed)
+        report = analytics._report(runs)
+        self.assertEqual(report["total_attempts"], 3)
+        self.assert_fields(report["overall"], uncached_input_samples=1, avg_uncached_input_tokens=0)
+        self.out = runs / "failed"
+        self.env.update(TEST_CODEX_EVENTS="[]", TEST_CODEX_EXIT="0")
+        self._run_single("resume", "--id", "usage-failed", "--dir", self.corpus, "--prompt", "Continue.")
+        resumed = self._read_json(self.out / "summary.json")
+        self.assertIsNone(resumed["prior_session"]["input_tokens"])
+        self.assertIs(resumed["resume_bloat_warning"], False)
+
     def test_resume_advises_at_cumulative_input_threshold_even_with_cache_hits(self):
         self.env["TEST_CODEX_CACHED_INPUT_TOKENS"] = "1500000"
         for tokens in (1_499_999, 1_500_000):
@@ -989,10 +1034,14 @@ class SingleRunnerGitTests(CodexGitTestCase):
         result = self._run_wrapper("run_codex.sh", "review", "--dir", repo, "--structured", "--stdout-mode", "compact")
         self._assert_exec_argv(self.out, target=repo, schema=review_schema.resolve())
         summary = self._read_json(self.out / "summary.json")
-        self.assert_fields(summary, review_engine="read-only-exec", structured_valid=True, clarity_footer=True)
+        self.assert_fields(summary, review_engine="read-only-exec", structured_valid=True, clarity_footer=False)
         self.assertIn("findings=1 (P1=1)", result.stdout)
         prompt = (Path(summary["attempt_dir"]) / "review_prompt.md").read_text(encoding="utf-8")
-        self.assertIn("## Output Clarity Contract", prompt)
+        self.assertNotIn("## Output Clarity Contract", prompt)
+        self.assertIn("Honor applicable repository and project instructions (AGENTS.md) unless the user "
+                      "or task spec explicitly overrides them.", prompt)
+        self.assertIn("You MUST NOT read ~/.codex/skills/*.", prompt)
+        self.assertNotIn("overrides repository AGENTS.md", prompt)
 
         self.out = self.temp / "invalid-review"
         self.env["TEST_CODEX_LAST_MESSAGE"] = json.dumps({**receipt, "findings": [

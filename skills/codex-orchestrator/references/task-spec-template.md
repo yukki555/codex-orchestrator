@@ -7,7 +7,7 @@ Copy this structure to `/tmp/codex-orchestrator/<task-id>/spec.md` (and keep per
 <!-- Clear, testable objective of what this single worker needs to implement, diagnose, or review. -->
 
 ## Instruction Precedence
-This Task Spec overrides repository `AGENTS.md` and `~/.codex/skills/*` wherever instructions conflict.
+Honor applicable repository and project instructions (`AGENTS.md`) unless the user or this Task Spec explicitly overrides them. Do not read `~/.codex/skills/*`.
 
 ## Shared Interface Contract (If Part of a Parallel DAG)
 <!-- Reference `/tmp/codex-orchestrator/<task-id>/contract.md` or inline the exact cross-module signatures, dict keys, CLI flags, and checkpoint schemas this worker MUST satisfy. -->

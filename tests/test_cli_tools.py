@@ -127,6 +127,17 @@ class AnalyticsCliTests(TempDirTestCase):
         self.assertIn("2/3 (66.7%)", table)
         self.assertIn("1/3 (33.3%)", table)
 
+    def test_usage_excludes_unknown_counts_and_preserves_legacy_zero(self):
+        for name, record in (
+            ("legacy-zero", {"tokens": {"input": 0, "cached": 0}}),
+            ("legacy-positive", {"tokens": {"uncached_input": 4}}),
+            ("unreported", {"usage_reported": False, "tokens": {"uncached_input": 0}}),
+            ("null", {"usage_reported": True, "tokens": {"uncached_input": None, "input": 5, "cached": 1}}),
+        ):
+            self._write(self.runs / name, {"status": "ok", **record})
+        report = self._run()
+        self.assert_fields(report["overall"], attempts=4, uncached_input_samples=2, avg_uncached_input_tokens=2)
+
     def test_skips_symlink_files_directories_and_root(self):
         outside = self.temp / "outside"
         self._write(outside, {"status": "ok"})

@@ -223,11 +223,11 @@ def _metrics(attempts: list[dict]) -> dict:
         duration = attempt.get("duration_s")
         if type(duration) is int or (type(duration) is float and math.isfinite(duration)):
             durations.append(duration)
+        if attempt.get("usage_reported") is False:
+            continue
         tokens = _object(attempt.get("tokens"))
-        sample = tokens.get("uncached_input")
-        if type(sample) is not int:
-            sample = _uncached_input(tokens.get("input"), tokens.get("cached"))
-        if sample is not None:
+        sample = tokens.get("uncached_input", _uncached_input(tokens.get("input"), tokens.get("cached")))
+        if type(sample) is int:
             uncached.append(sample)
 
     return {

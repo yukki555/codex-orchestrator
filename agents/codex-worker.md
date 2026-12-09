@@ -40,6 +40,7 @@ Prefer `Model="flash"` to launch immutable Manager-authored specs and compress n
 
 1. **Prepare Spec, Corpus & Environment Boundary**:
    * Read the Spec / Manifest path from the Manager, or write an inline Spec to `/tmp/codex-orchestrator/<task-id>/spec.md`.
+   * Carry applicable parent restrictions on hosts, allowed and protected paths, network and offline access, corpus read-only access, and mutations into child briefs and specs. Stop and report if authorization for a restricted or mutating operation is unclear.
    * Keep Codex **local-only & offline by default**. Collect the corpus outside Codex and use the Manager's `remote-runner` receipt for remote sync or cluster checks.
 2. **Invoke Codex CLI & Inspect Artifacts Directly**:
    * Run `run_codex.sh` (or `run_codex_parallel.sh`) with `--structured` by default.

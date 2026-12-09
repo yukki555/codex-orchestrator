@@ -75,8 +75,15 @@ async def main():
     corpus_dir = args["corpus_dir"]
     slices = args["slices"]
     out_dir = args["out_dir"].rstrip("/")
+    restrictions = []
+    for key in ("restrictions", "constraints"):
+        value = args.get(key) or []
+        restrictions.extend([value] if isinstance(value, str) else value)
+    parent_restrictions = "\n".join(restrictions)
 
     def worker_prompt(mode, worker_dir, spec):
+        if parent_restrictions:
+            spec += f"\n\n## Parent Restrictions\n{parent_restrictions}"
         spec_path = f"{worker_dir}/spec.md"
         command = shlex.join([
             str(runner), mode, "--structured", "--ephemeral", "--dir", corpus_dir,

@@ -361,6 +361,30 @@ class ProfilesAndStdoutTests(CodexTestCase):
                 if warning:
                     self.assertIn(warning, result.stderr)
 
+    def test_bundled_schemas_omit_only_the_clarity_footer(self):
+        bundled = REFERENCES / "codex-output-schema.json"
+        custom = self.temp / bundled.name
+        custom.write_bytes(bundled.read_bytes())
+        spec = self.corpus / "spec.md"
+        spec.write_text("Inspect the corpus. Keep networking disabled.\n", encoding="utf-8")
+        for name, args, clarity in (
+            ("structured", ("--structured",), False),
+            ("bundled-path", ("--schema", bundled), False),
+            ("custom-path", ("--schema", custom), True),
+            ("plain", (), True),
+        ):
+            with self.subTest(case=name):
+                self.out = self.temp / name
+                self._run_single("implement", "--dir", self.corpus, "--spec", spec,
+                                 "--protected-path", "locked.py", *args)
+                summary = self._read_json(self.out / "summary.json")
+                self.assert_fields(summary, clarity_footer=clarity, structured_valid=True if args else None)
+                body = (Path(summary["attempt_dir"]) / "effective_prompt.md").read_text(encoding="utf-8")
+                self.assertEqual(single_runner.OUTPUT_CLARITY_FOOTER in body, clarity)
+                self.assertTrue(body.startswith(spec.read_text(encoding="utf-8")))
+                self.assertIn('## Protected Paths\n\nDo not change paths matching these patterns:\n- "locked.py"', body)
+                self.assertIn(single_runner.DISCIPLINE_FOOTER, body)
+
     def test_ensure_private_dir_rejects_unsafe_directories(self):
         from codex_orch.env import ensure_private_dir
 
@@ -420,6 +444,39 @@ class ProfilesAndStdoutTests(CodexTestCase):
         self.assertIn("stderr fixture [REDACTED]", result.stdout)
         for secret in (ghp, bearer, sk):
             self.assertNotIn(secret, result.stdout + result.stderr + summary_path.read_text(encoding="utf-8"))
+
+    def test_auto_failure_diagnostics_bound_lines_and_excerpts_without_changing_full_mode(self):
+        secret = "sk-fixtureOpenAIToken1234"
+        oversized = "界" * 1500 + " end-of-oversized-line"
+        self.env.update(
+            TEST_CODEX_EXIT="17",
+            TEST_CODEX_STDERR="\n".join(f"stderr {i} {secret} {oversized}" for i in range(8)),
+            TEST_CODEX_EVENTS=json.dumps([
+                {"type": "error", "message": f"event {i} {secret} {oversized}"} for i in range(8)
+            ]),
+        )
+        for mode in ("auto", "full"):
+            with self.subTest(mode=mode):
+                self.out = self.temp / mode
+                result = self._consult_in_process("--stdout-mode", mode, exit_code=17)
+                event_excerpt, stderr_excerpt = result.stdout.split("--- event_errors ---\n")[1].split(
+                    "--- stderr (tail) ---\n")
+                for excerpt, artifact, prefix in ((event_excerpt, "events.jsonl", "error: event"),
+                                                  (stderr_excerpt, "stderr.log", "stderr")):
+                    self.assertIn(f"{prefix} 0 [REDACTED]", excerpt)
+                    self.assertNotIn(secret, excerpt)
+                    path = self.out / artifact
+                    self.assertIn(secret, path.read_text(encoding="utf-8"))
+                    self.assertIn("end-of-oversized-line", path.read_text(encoding="utf-8"))
+                    if mode == "auto":
+                        body, pointer = excerpt.rsplit("Full diagnostics: ", 1)
+                        self.assertEqual(pointer, f"{path}\n")
+                        self.assertNotIn("end-of-oversized-line", body)
+                        self.assertLessEqual(len(body.encode("utf-8")), 1024)
+                        self.assertTrue(all(len(line.encode("utf-8")) <= 256
+                                            for line in body.splitlines(keepends=True)))
+                    else:
+                        self.assertEqual(excerpt.count(oversized), 8)
 
     def test_run_codex_classifies_quota_errors_from_either_stream(self):
         self._stub_action('''\

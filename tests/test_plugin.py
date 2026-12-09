@@ -265,7 +265,7 @@ class AntigravityPluginTests(TempDirTestCase):
         transcript.write_text("\n" + json.dumps(record) + "\ninvalid later row\n", encoding="utf-8")
         return transcript
 
-    def test_read_guard_denial_routes_bounded_research(self):
+    def test_read_guard_denial_prioritizes_targeted_extraction(self):
         path = self.temp / "large-source.py"
         path.write_bytes(b"source line\n" * 3000)
         result = evaluate_read_guard({"toolCall": {"name": "read_file", "args": {"Path": str(path)}}}, environ={})
@@ -273,12 +273,12 @@ class AntigravityPluginTests(TempDirTestCase):
         self.assertEqual(result["decision"], "deny")
         for fragment in (
             "通常 <= 200 行", "护栏硬上限为 <= 450 行且 <= 32,768 字节",
-            "StartLine/EndLine", "CODEX_READ_GUARD=off", "全文读取", "定向 rg",
-            'invoke_subagent(TypeName="research", Model="flash")',
-            "目标文件或符号", "<= 6", "每段 <= 200 行", "<= 8", "path:line", "未解决的问题",
-            'Model="inherit"', "跨模块架构或状态流审计", "范围和停止条件",
+            "StartLine/EndLine", "CODEX_READ_GUARD=off", "全文读取", "定向 rg 或 ag-peek",
+            "仅在确需跨多个文件广泛查证时委派 research 子代理", "范围和停止条件",
         ):
             self.assertIn(fragment, result["reason"])
+        self.assertLess(result["reason"].index("StartLine/EndLine"), result["reason"].index("定向 rg 或 ag-peek"))
+        self.assertLess(result["reason"].index("定向 rg 或 ag-peek"), result["reason"].index(read_guard.RESEARCH_ROUTING))
 
     def test_read_guard_scope_bounds_exemptions_and_fail_open(self):
         root = self.temp
@@ -342,14 +342,15 @@ class AntigravityPluginTests(TempDirTestCase):
                     classify.assert_called_once_with(row)
                     reason = output["reason"]
                     for fragment in ("large.txt", "21.5 KB", "11,000 行", "StartLine/EndLine", "<= 450",
-                                     "rg", "python3", "CODEX_READ_GUARD=off", "全文读取"):
+                                     "rg", "ag-peek", "CODEX_READ_GUARD=off", "全文读取"):
                         self.assertIn(fragment, reason)
                     if name in ("child marker", "child transcript"):
                         self.assertIn("ag-peek outline/symbol", reason)
+                        self.assertIn("python3", reason)
                         self.assertNotIn("invoke_subagent", reason)
                         self.assertNotIn(read_guard.RESEARCH_ROUTING, reason)
                     else:
-                        self.assertIn('TypeName="research"', reason)
+                        self.assertIn(read_guard.RESEARCH_ROUTING, reason)
 
     def test_communication_charter_consistency(self):
         charter = REFERENCES / "user-brief-template.md"
@@ -512,6 +513,42 @@ class AntigravityPluginTests(TempDirTestCase):
                     self.assertEqual(output["prioritized_challenges"], [])
                     self.assertTrue(all(item["result"]["verdict"] == "blocked" for item in output["critics"]))
 
+    def test_research_workflow_carries_parent_restrictions_into_every_brief(self):
+        path = CORE_SKILL / "workflows" / "research_parallel.py"
+        code = compile(path.read_bytes(), str(path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+        prompts = []
+
+        async def agent(*, prompt, schema, role, type_name):
+            prompts.append(prompt)
+            return None
+
+        async def parallel(items, worker):
+            return [await worker(item) for item in items]
+
+        for extra, expected in (
+            ({}, ""),
+            ({"restrictions": "Exclude host host-a."}, "Exclude host host-a."),
+            ({"constraints": ["Keep the corpus read-only.", "Keep networking disabled."]},
+             "Keep the corpus read-only.\nKeep networking disabled."),
+            ({"restrictions": ["Exclude host host-a."], "constraints": "Protect /tmp/corpus."},
+             "Exclude host host-a.\nProtect /tmp/corpus."),
+        ):
+            with self.subTest(args=extra):
+                prompts.clear()
+                asyncio.run(eval(code, {
+                    "__file__": str(path),
+                    "args": {"corpus_dir": "/tmp/corpus", "out_dir": "/tmp/output", "run_critique": True,
+                             "slices": [{"name": "first", "question": "What is known?"}], **extra},
+                    "agent": agent, "parallel": parallel, "phase": lambda _: None, "log": lambda _: None,
+                }))
+                self.assertEqual(len(prompts), 2)
+                for prompt in prompts:
+                    if expected:
+                        self.assertIn(f"## Parent Restrictions\n{expected}\n\n", prompt)
+                        self.assertLess(prompt.index(expected), prompt.index("## Output Clarity Contract"))
+                    else:
+                        self.assertNotIn("## Parent Restrictions", prompt)
+
     def test_scripts_syntax_and_no_personal_paths(self):
         for script in ("run_codex.sh", "run_codex_parallel.sh", HANDOFF_SH.name, "analytics.sh", "doctor.sh"):
             with self.subTest(script=script):
@@ -637,7 +674,7 @@ class AntigravityPluginTests(TempDirTestCase):
             self.assertEqual(decision(jsonl)["decision"], "deny")
             bounded = decision(jsonl, StartLine=1, EndLine=20)
             self.assertEqual(bounded["decision"], "deny")
-            self.assertIn("请缩小行范围至 32,768 字节以内，或用 rg 或简短的 python3", bounded["reason"])
+            self.assertIn("请缩小行范围至 32,768 字节以内，或用定向 rg 或 ag-peek", bounded["reason"])
             self.assertIn(read_guard.RESEARCH_ROUTING, bounded["reason"])
             self.assertNotIn("<= 450 行", bounded["reason"])
             self.assertEqual(decision(jsonl, StartLine=5, EndLine=10)["decision"], "allow")
@@ -652,7 +689,7 @@ class AntigravityPluginTests(TempDirTestCase):
                 unverifiable = decision(huge, StartLine=1, EndLine=20)
                 open_guard.assert_not_called()
             self.assertEqual(unverifiable["decision"], "deny")
-            self.assertIn("无法确认所选片段不超过 32,768 字节。请直接用 rg 或简短的 python3", unverifiable["reason"])
+            self.assertIn("无法确认所选片段不超过 32,768 字节。请直接用定向 rg 或 ag-peek", unverifiable["reason"])
             self.assertIn(read_guard.RESEARCH_ROUTING, unverifiable["reason"])
             self.assertNotIn("StartLine/EndLine", unverifiable["reason"])
 
@@ -815,6 +852,6 @@ class AntigravityPluginTests(TempDirTestCase):
                         "Path": str(path), "ByteOffset": 1, "StartLine": line, "EndLine": line,
                     }}}, environ={})
                     self.assertEqual(result["decision"], "deny")
-                    extraction = "用 ag-peek outline/symbol、rg" if child else "用 rg"
+                    extraction = "用 ag-peek outline/symbol、rg" if child else "用定向 rg 或 ag-peek"
                     self.assertIn(guidance + extraction, result["reason"])
                     self.assertNotIn("StartLine/EndLine", result["reason"])

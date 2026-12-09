@@ -202,6 +202,7 @@ class CodexTestCase(TempDirTestCase):
                 "input_tokens": int(os.environ.get("TEST_CODEX_INPUT_TOKENS", "1")),
                 "cached_input_tokens": int(os.environ.get("TEST_CODEX_CACHED_INPUT_TOKENS", "0")),
                 "output_tokens": 1,
+                "reasoning_output_tokens": 0,
             }}))
             if stderr := os.environ.get("TEST_CODEX_STDERR"):
                 print(stderr, file=sys.stderr)

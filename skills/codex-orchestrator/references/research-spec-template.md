@@ -7,7 +7,7 @@ Copy this structure to `/tmp/codex-orchestrator/<task-id>/spec-<slice>.md` befor
 <!-- Exact question, comparison scope, or hypothesis this worker must investigate, challenge, or verify. -->
 
 ## Instruction Precedence
-This Task Spec overrides repository `AGENTS.md` and generic skills wherever instructions conflict.
+Honor applicable repository and project instructions (`AGENTS.md`) unless the user or this Task Spec explicitly overrides them. Do not read `~/.codex/skills/*`.
 
 ## Corpus & Source Index
 <!-- For offline reproducible runs (default), list the frozen read-only files under `/tmp/codex-orchestrator/<task-id>/corpus/` and relevant workspace paths. -->

@@ -1086,13 +1086,26 @@ window.CodexMonitorRender = (() => {
   }
 
   function metrics({ summary, run, usage, commandCount, elapsed }) {
-    const tokens = summary?.tokens ?? {};
-    const input = tokens.input ?? usage?.input_tokens;
-    const cached = tokens.cached ?? usage?.cached_input_tokens;
-    const uncached = tokens.uncached_input ?? (Number.isFinite(input) && Number.isFinite(cached) ? Math.max(0, input - cached) : null);
-    const output = tokens.output ?? usage?.output_tokens;
-    const reasoning = tokens.reasoning ?? usage?.reasoning_output_tokens;
+    const reported = summary?.usage_reported !== false;
+    const tokens = reported ? summary?.tokens ?? {} : {};
+    if (!reported) usage = null;
+    const count = (key, liveValue) => Object.hasOwn(tokens, key) ? tokens[key] : liveValue;
+    const input = count("input", usage?.input_tokens);
+    const cached = count("cached", usage?.cached_input_tokens);
+    const cacheWrite = count("cache_write", usage?.cache_write_input_tokens);
+    const uncached = count("uncached_input", Number.isFinite(input) && Number.isFinite(cached)
+      ? Math.max(0, input - cached) : input === 0 ? 0 : null);
+    const output = count("output", usage?.output_tokens);
+    const reasoning = count("reasoning", usage?.reasoning_output_tokens);
+    const hasInput = Number.isFinite(input) && input > 0;
     const abbreviate = (value) => compact(value, [[1e9, "B"], [1e6, "M"], [1e3, "K"]]);
+    const cacheDetails = [];
+    if (hasInput && Number.isFinite(cached)) {
+      cacheDetails.push(el("span", null, (cached / input * 100).toFixed(1) + "% 命中"));
+    }
+    if (Number.isFinite(cacheWrite)) {
+      cacheDetails.push(el("span", null, "缓存写入 " + abbreviate(cacheWrite)));
+    }
     const card = (label, value, extra = []) => {
       const node = el("div", "metric-card");
       const details = el("div", "metric-detail");
@@ -1108,9 +1121,8 @@ window.CodexMonitorRender = (() => {
     execution.title = hasRunnerDuration ? "Codex 内核执行耗时" : "总经过耗时（含封装与等待）";
     const grid = el("div", "metrics-grid");
     grid.append(
-      card("输入与缓存", abbreviate(input), Number.isFinite(cached) && input > 0
-        ? [el("span", null, (cached / input * 100).toFixed(1) + "% 命中")] : []),
-      card("未缓存输入", abbreviate(uncached), Number.isFinite(uncached) && input > 0
+      card("输入与缓存", abbreviate(input), cacheDetails),
+      card("未缓存输入", abbreviate(uncached), hasInput && Number.isFinite(uncached)
         ? [el("span", null, (uncached / input * 100).toFixed(1) + "% 未命中")] : []),
       card("输出 / 推理", abbreviate(output) + " / " + abbreviate(reasoning), [el("span", null, "输出 / 思考 Token")]),
       execution,

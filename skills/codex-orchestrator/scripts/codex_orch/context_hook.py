@@ -213,7 +213,8 @@ def _noise_notice(
         status = (
             f"当前上下文已直接读取 {telemetry.read_file_count} 次文件{unbounded}，"
             f"已使用 {assessment.active_tokens:,} tokens。{spike}"
-            f"若现有证据已足够回答，请直接作答；否则{advice}，优先一步提取（如 rg -n -A 20）或委派研究。{RESEARCH_ROUTING}"
+            f"若现有证据已足够回答，请直接作答；否则{advice}，优先用定向 rg（如 rg -n -A 20）或 ag-peek。"
+            f"{RESEARCH_ROUTING}"
         )
     elif nudge == "post_research_read_noise":
         status = (
@@ -230,7 +231,7 @@ def _noise_notice(
             f"距上次委派 research 后直接读取 {telemetry.reads_since_last_research} 次"
             "（尚未委派时从本轮 checkpoint 开始计数）。"
             f"已使用 {assessment.active_tokens:,} tokens。"
-            f"可用 rg/python3 提取所需片段，保留 {soft_label} soft budget。{RESEARCH_ROUTING}"
+            f"优先用定向 rg 或 ag-peek 提取所需片段，保留 {soft_label} soft budget。{RESEARCH_ROUTING}"
         )
     return _inject(
         f"[codex-context-handoff:{nudge}] {status}",
