@@ -3374,6 +3374,10 @@ run(async () => {
             (3, {"tokens": {"input": 0, "cached": 0}}, {"tokens": {"input": 0, "cached": 0}}),
             (4, {"usage_reported": True, "tokens": {"input": None, "uncached_input": None, "output": 5}},
              {"usage_reported": True, "tokens": {"input": None, "uncached_input": None, "output": 5}}),
+            (5, {"tokens": {"input": 9, "cached": 2, "uncached_input": None}},
+             {"tokens": {"input": 9, "cached": 2, "uncached_input": None}}),
+            (6, {"tokens": {"input": 9, "cached": 2, "uncached_input": -7, "cache_write": -3, "output": False}},
+             {"tokens": {"input": 9, "cached": 2}}),
         ):
             run_id, directory = self.add_run(number, phase="done")
             (directory / "summary.json").write_text(json.dumps(record), encoding="utf-8")
@@ -3387,7 +3391,7 @@ run(async () => {
   await settle();
   const render = page.window.CodexMonitorRender.renderArtifacts;
   const context = { run: {}, elapsed: "--:--", usage: { input_tokens: 30, cached_input_tokens: 20 } };
-  const [unknown, zero, legacy, partial] = payloads.map((payload) =>
+  const [unknown, zero, legacy, partial, legacyNull, invalid] = payloads.map((payload) =>
     render(payload, context).root.querySelectorAll("div").filter((node) => node.classList.contains("metric-card")));
   assert.deepEqual(unknown.slice(0, 3).map((card) => card.querySelectorAll("strong")[0].textContent),
     ["—", "—", "— / —"]);
@@ -3396,6 +3400,9 @@ run(async () => {
   assert.equal(legacy[0].textContent, "输入与缓存0");
   assert.deepEqual(partial.slice(0, 3).map((card) => card.querySelectorAll("strong")[0].textContent),
     ["—", "—", "5 / —"]);
+  assert.equal(legacyNull[1].querySelectorAll("strong")[0].textContent, "7");
+  assert.equal(invalid[1].querySelectorAll("strong")[0].textContent, "7");
+  assert.doesNotMatch(invalid[0].textContent, /缓存写入/);
 });
 """)
 
@@ -3411,7 +3418,9 @@ run(async () => {
         )
         attack = "<img src=x onerror=alert(1)>"
         (active / "events.jsonl").write_bytes(line({
-            "type": "turn.completed", "usage": {"input_tokens": 2130000, "cached_input_tokens": 2051300},
+            "type": "turn.completed", "usage": {"input_tokens": 2100000, "cached_input_tokens": 2051300},
+        }) + line({
+            "type": "turn.completed", "usage": {"input_tokens": 30000},
         }) + b'{"partial":')
         (done / "events.jsonl").write_bytes(b"".join(map(line, [
             {"type": "turn.started"},

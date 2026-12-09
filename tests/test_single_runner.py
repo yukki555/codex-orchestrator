@@ -500,6 +500,17 @@ class SingleRunnerTests(CodexTestCase):
         self.assertIsNone(resumed["prior_session"]["input_tokens"])
         self.assertIs(resumed["resume_bloat_warning"], False)
 
+    def test_event_telemetry_accumulates_partial_usage_across_completed_turns(self):
+        events = self.temp / "events.jsonl"
+        events.write_text("\n".join(json.dumps({"type": "turn.completed", "usage": usage}) for usage in (
+            {"input_tokens": 100, "cached_input_tokens": 25, "output_tokens": 5, "cache_write_input_tokens": 0},
+            {"input_tokens": 40, "output_tokens": 3, "cached_input_tokens": None},
+        )) + "\n", encoding="utf-8")
+        _, telemetry, _, _ = single_runner.event_telemetry(events)
+        self.assert_fields(telemetry, usage_reported=True, malformed_event_lines=0, tokens={
+            "input": 140, "cached": 25, "cache_write": 0, "uncached_input": 115, "output": 8, "reasoning": None,
+        })
+
     def test_resume_advises_at_cumulative_input_threshold_even_with_cache_hits(self):
         self.env["TEST_CODEX_CACHED_INPUT_TOKENS"] = "1500000"
         for tokens in (1_499_999, 1_500_000):

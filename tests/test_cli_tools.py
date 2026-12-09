@@ -132,11 +132,26 @@ class AnalyticsCliTests(TempDirTestCase):
             ("legacy-zero", {"tokens": {"input": 0, "cached": 0}}),
             ("legacy-positive", {"tokens": {"uncached_input": 4}}),
             ("unreported", {"usage_reported": False, "tokens": {"uncached_input": 0}}),
-            ("null", {"usage_reported": True, "tokens": {"uncached_input": None, "input": 5, "cached": 1}}),
+            ("null", {"usage_reported": True, "tokens": {"uncached_input": None, "input": 5, "cached": None}}),
         ):
             self._write(self.runs / name, {"status": "ok", **record})
         report = self._run()
         self.assert_fields(report["overall"], attempts=4, uncached_input_samples=2, avg_uncached_input_tokens=2)
+
+    def test_uncached_usage_falls_back_to_valid_input_and_cache_counts(self):
+        for record, expected in (
+            ({"tokens": {"uncached_input": None, "input": 9, "cached": 2}}, 7),
+            ({"usage_reported": True, "tokens": {"uncached_input": None, "input": 5, "cached": 1}}, 4),
+            ({"tokens": {"uncached_input": -7, "input": 9, "cached": 3}}, 6),
+            ({"tokens": {"uncached_input": False, "input": 9, "cached": 4}}, 5),
+            ({"tokens": {"uncached_input": -7}}, None),
+            ({"tokens": {"input": -9, "cached": 2}}, None),
+            ({"tokens": {"input": 9, "cached": -2}}, None),
+        ):
+            with self.subTest(record=record):
+                result = analytics._metrics([{"status": "ok", **record}])
+                self.assert_fields(result, uncached_input_samples=int(expected is not None),
+                                   avg_uncached_input_tokens=expected)
 
     def test_skips_symlink_files_directories_and_root(self):
         outside = self.temp / "outside"

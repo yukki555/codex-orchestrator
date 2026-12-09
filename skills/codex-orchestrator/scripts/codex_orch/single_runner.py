@@ -407,8 +407,8 @@ def _session_summaries(root: Path, *, max_depth: int):
 
 
 def _uncached_input(input_tokens, cached_tokens) -> int | None:
-    if type(input_tokens) is int:
-        if type(cached_tokens) is int:
+    if type(input_tokens) is int and input_tokens >= 0:
+        if type(cached_tokens) is int and cached_tokens >= 0:
             return max(0, input_tokens - cached_tokens)
         if input_tokens == 0:
             return 0
@@ -543,9 +543,10 @@ def prior_session(thread_id, *, inherit_dirs, out_dir: Path | None = None,
             uncached = tokens.get("uncached_input")
             if type(uncached) is not int or uncached < 0:
                 uncached = _uncached_input(tokens.get("input"), tokens.get("cached"))
+            if uncached is None and usage_reported is not True:
+                uncached = input_tokens
             model_provider = data.get("model_provider")
-            return PriorSession(found_id, model, add_dirs, input_tokens,
-                                input_tokens if uncached is None else uncached,
+            return PriorSession(found_id, model, add_dirs, input_tokens, uncached,
                                 status if isinstance(status, str) else "", _immutable_summary_path(path, data),
                                 effort=effort, model_provider=model_provider if isinstance(model_provider, str) else "")
     return None
@@ -1662,10 +1663,11 @@ def event_telemetry(events_path):
                 usage = live_events.project_usage(obj["usage"])
                 if any(value is None and obj["usage"].get(key) is not None for key, value in usage.items()):
                     malformed += 1
-                if any(value is not None for value in usage.values()):
-                    usage_reported = True
-                    tokens = {key: usage[source] for key, source in token_fields.items()}
-                    tokens["uncached_input"] = _uncached_input(tokens["input"], tokens["cached"])
+                for key, source in token_fields.items():
+                    value = usage[source]
+                    if value is not None:
+                        usage_reported = True
+                        tokens[key] = (tokens[key] or 0) + value
             elif etype in ("error", "turn.failed"):
                 error = obj.get("message") if etype == "error" else obj.get("error")
                 if etype == "turn.failed" and isinstance(error, dict):
@@ -1674,6 +1676,7 @@ def event_telemetry(events_path):
                     seen_errors.add(error)
                     event_errors.append(f"{etype}: {env.redact_secrets(error)}")
 
+    tokens["uncached_input"] = _uncached_input(tokens["input"], tokens["cached"])
     telemetry = {"thread_id": thread_id or "unknown", "commands": commands, "malformed_event_lines": malformed,
                  "cmd_output_kb": round(cmd_output_bytes / 1024.0, 2), "tokens": tokens,
                  "usage_reported": usage_reported}
@@ -1752,14 +1755,21 @@ def describe_failure(summary):
     return f"Run failed with wrapper exit code {code}. Inspect summary.json."
 
 
-def _print_failure_excerpt(text, artifact):
+def _print_failure_excerpt(text, artifact, *, from_end=False):
     remaining = 1024
-    for line in env.redact_secrets(text).splitlines():
+    lines = env.redact_secrets(text).splitlines()
+    excerpts = []
+    for line in reversed(lines) if from_end else lines:
         if remaining == 0:
             break
-        excerpt = compact_stdout.utf8_truncate(line, min(255, remaining - 1))
+        excerpt = compact_stdout.utf8_truncate(line, 255 if from_end else min(255, remaining - 1))
+        size = len(excerpt.encode("utf-8")) + 1
+        if size > remaining:
+            break
+        excerpts.append(excerpt)
+        remaining -= size
+    for excerpt in reversed(excerpts) if from_end else excerpts:
         print(excerpt)
-        remaining -= len(excerpt.encode("utf-8")) + 1
     print(f"Full diagnostics: {artifact}")
 
 
@@ -1846,16 +1856,19 @@ def announce(summary, failure_line, preview, schema_error, event_errors, stderr_
                 break
     show_child_diagnostics = failed and summary["stdout_mode"] not in ("facts", "compact")
     auto = summary["stdout_mode"] == "auto"
+    attempt_dir = Path(summary["attempt_dir"]) if summary.get("attempt_dir") else None
     if show_child_diagnostics and event_errors:
         print("--- event_errors ---")
         if auto:
-            _print_failure_excerpt("\n".join(event_errors), summary["events"])
+            events = attempt_dir / ARTIFACT_NAMES["events"] if attempt_dir else summary["events"]
+            _print_failure_excerpt("\n".join(event_errors), events)
         else:
             print("\n".join(event_errors))
     if show_child_diagnostics and stderr_tail:
         print("--- stderr (tail) ---")
         if auto:
-            _print_failure_excerpt("".join(stderr_tail), summary["stderr"])
+            stderr = attempt_dir / ARTIFACT_NAMES["stderr"] if attempt_dir else summary["stderr"]
+            _print_failure_excerpt("".join(stderr_tail), stderr, from_end=True)
         else:
             print(env.redact_secrets("".join(stderr_tail)), end="")
 

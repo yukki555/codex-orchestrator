@@ -399,7 +399,7 @@ def _project_summary(record):
         summary["tokens"] = {
             key: None if usage_reported is False else tokens[key]
             for key in ("input", "cached", "cache_write", "uncached_input", "output", "reasoning")
-            if key in tokens and (tokens[key] is None or type(tokens[key]) is int)
+            if key in tokens and (tokens[key] is None or (type(tokens[key]) is int and tokens[key] >= 0))
         }
     provenance = record.get("provenance")
     if isinstance(provenance, dict):

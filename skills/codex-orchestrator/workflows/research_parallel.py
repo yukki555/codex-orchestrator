@@ -2,6 +2,7 @@
 
 import json
 import shlex
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -77,8 +78,13 @@ async def main():
     out_dir = args["out_dir"].rstrip("/")
     restrictions = []
     for key in ("restrictions", "constraints"):
-        value = args.get(key) or []
-        restrictions.extend([value] if isinstance(value, str) else value)
+        value = args.get(key) or ()
+        if isinstance(value, Mapping):
+            value = (f"{name}: {entry}" for name, entry in value.items())
+        elif isinstance(value, str):
+            value = (value,)
+        lines = (str(entry) for entry in value if entry is not None)
+        restrictions.extend(line for line in lines if line.strip())
     parent_restrictions = "\n".join(restrictions)
 
     def worker_prompt(mode, worker_dir, spec):

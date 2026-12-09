@@ -13,6 +13,7 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from types import MappingProxyType
 from unittest import mock
 
 if __package__:
@@ -532,6 +533,13 @@ class AntigravityPluginTests(TempDirTestCase):
              "Keep the corpus read-only.\nKeep networking disabled."),
             ({"restrictions": ["Exclude host host-a."], "constraints": "Protect /tmp/corpus."},
              "Exclude host host-a.\nProtect /tmp/corpus."),
+            ({"constraints": {"exclude_hosts": ["host-a"], "protected_paths": ["/tmp/corpus"]}},
+             "exclude_hosts: ['host-a']\nprotected_paths: ['/tmp/corpus']"),
+            ({"restrictions": MappingProxyType({"network": {"allowed": False}}),
+              "constraints": ["Read only.", "", "  ", None, 0, Path("/tmp/corpus"), {"exclude": "host-b"}]},
+             "network: {'allowed': False}\nRead only.\n0\n/tmp/corpus\n{'exclude': 'host-b'}"),
+            ({"restrictions": "   ", "constraints": ("\n", "Keep networking disabled.")},
+             "Keep networking disabled."),
         ):
             with self.subTest(args=extra):
                 prompts.clear()

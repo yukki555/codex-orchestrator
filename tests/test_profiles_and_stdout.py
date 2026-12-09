@@ -448,9 +448,10 @@ class ProfilesAndStdoutTests(CodexTestCase):
     def test_auto_failure_diagnostics_bound_lines_and_excerpts_without_changing_full_mode(self):
         secret = "sk-fixtureOpenAIToken1234"
         oversized = "界" * 1500 + " end-of-oversized-line"
+        final_error = "RuntimeError: final stderr line"
         self.env.update(
             TEST_CODEX_EXIT="17",
-            TEST_CODEX_STDERR="\n".join(f"stderr {i} {secret} {oversized}" for i in range(8)),
+            TEST_CODEX_STDERR="\n".join([*(f"stderr {i} {secret} {oversized}" for i in range(8)), final_error]),
             TEST_CODEX_EVENTS=json.dumps([
                 {"type": "error", "message": f"event {i} {secret} {oversized}"} for i in range(8)
             ]),
@@ -461,13 +462,15 @@ class ProfilesAndStdoutTests(CodexTestCase):
                 result = self._consult_in_process("--stdout-mode", mode, exit_code=17)
                 event_excerpt, stderr_excerpt = result.stdout.split("--- event_errors ---\n")[1].split(
                     "--- stderr (tail) ---\n")
+                attempt_dir = Path(self._read_json(self.out / "summary.json")["attempt_dir"])
+                self.assertIn(f"{final_error}\n", stderr_excerpt)
                 for excerpt, artifact, prefix in ((event_excerpt, "events.jsonl", "error: event"),
                                                   (stderr_excerpt, "stderr.log", "stderr")):
-                    self.assertIn(f"{prefix} 0 [REDACTED]", excerpt)
                     self.assertNotIn(secret, excerpt)
-                    path = self.out / artifact
-                    self.assertIn(secret, path.read_text(encoding="utf-8"))
-                    self.assertIn("end-of-oversized-line", path.read_text(encoding="utf-8"))
+                    path = attempt_dir / artifact
+                    contents = path.read_text(encoding="utf-8")
+                    self.assertIn(secret, contents)
+                    self.assertIn("end-of-oversized-line", contents)
                     if mode == "auto":
                         body, pointer = excerpt.rsplit("Full diagnostics: ", 1)
                         self.assertEqual(pointer, f"{path}\n")
@@ -475,8 +478,20 @@ class ProfilesAndStdoutTests(CodexTestCase):
                         self.assertLessEqual(len(body.encode("utf-8")), 1024)
                         self.assertTrue(all(len(line.encode("utf-8")) <= 256
                                             for line in body.splitlines(keepends=True)))
+                        if artifact == "stderr.log":
+                            self.assertEqual([line.split(" [REDACTED]")[0] for line in body.splitlines()],
+                                             ["stderr 5", "stderr 6", "stderr 7", final_error])
+                        else:
+                            self.assertTrue(body.startswith("error: event 0 [REDACTED]"))
                     else:
+                        self.assertIn(f"{prefix} 0 [REDACTED]", excerpt)
                         self.assertEqual(excerpt.count(oversized), 8)
+                if mode == "auto":
+                    with mock.patch.dict(self.env, TEST_CODEX_STDERR="retry stderr", TEST_CODEX_EVENTS="[]"):
+                        self._consult_in_process("--stdout-mode", mode, exit_code=17)
+                    for artifact in ("events.jsonl", "stderr.log"):
+                        self.assertIn(secret, (attempt_dir / artifact).read_text(encoding="utf-8"))
+                        self.assertNotIn(secret, (self.out / artifact).read_text(encoding="utf-8"))
 
     def test_run_codex_classifies_quota_errors_from_either_stream(self):
         self._stub_action('''\
@@ -641,6 +656,28 @@ class ProfilesAndStdoutTests(CodexTestCase):
                     self.assertNotIn("resume_bloat_reasons", summary)
                     self.assertNotIn("warning: resuming", result.stderr)
                     self.assertNotIn("tip: resume bloat warning", result.stdout)
+
+    def test_resume_with_partial_usage_warns_only_for_cumulative_input(self):
+        for tokens, reasons in (
+            (500_000, []),
+            (1_500_000, ["prior cumulative input tokens (1,500,000) >= 1,500,000"]),
+        ):
+            with self.subTest(tokens=tokens):
+                parent = self.temp / str(tokens)
+                self.out = parent / "resume"
+                prior = parent / "prior" / "summary.json"
+                prior.parent.mkdir(parents=True)
+                prior.write_text(json.dumps({
+                    "thread_id": "partial-usage", "status": "ok", "usage_reported": True,
+                    "tokens": {"input": tokens, "cached": None, "uncached_input": None},
+                }), encoding="utf-8")
+                result = self._run_single("resume", "--id", "partial-usage", "--dir", self.corpus,
+                                          "--prompt", "Continue.")
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual(summary["prior_session"]["input_tokens"], tokens)
+                self.assertIs(summary["resume_bloat_warning"], bool(reasons))
+                self.assertEqual(summary.get("resume_bloat_reasons", []), reasons)
+                self.assertNotIn("prior uncached input tokens", result.stderr)
 
     def test_run_codex_stdout_byte_threshold_and_modes(self):
         multibyte_key = "字段" * 720

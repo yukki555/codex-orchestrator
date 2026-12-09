@@ -1093,7 +1093,7 @@ window.CodexMonitorRender = (() => {
     const input = count("input", usage?.input_tokens);
     const cached = count("cached", usage?.cached_input_tokens);
     const cacheWrite = count("cache_write", usage?.cache_write_input_tokens);
-    const uncached = count("uncached_input", Number.isFinite(input) && Number.isFinite(cached)
+    const uncached = tokens.uncached_input ?? (Number.isFinite(input) && Number.isFinite(cached)
       ? Math.max(0, input - cached) : input === 0 ? 0 : null);
     const output = count("output", usage?.output_tokens);
     const reasoning = count("reasoning", usage?.reasoning_output_tokens);
