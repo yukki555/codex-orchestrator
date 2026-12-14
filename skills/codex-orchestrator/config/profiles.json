@@ -1,21 +1,21 @@
 {
-  "version": "4.5.0",
+  "version": "4.6.0",
   "valid_modes": ["consult", "implement", "review", "resume", "research", "critique", "analyze"],
-  "valid_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "inherit"],
+  "valid_efforts": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent", "inherit"],
   "valid_speeds": ["default", "fast", "ultrafast", "inherit"],
   "valid_verbosities": ["low", "medium", "high", "inherit"],
   "valid_stdout_modes": ["auto", "compact", "facts", "full"],
-  "fast_preset": {"model": "gpt-6.2-sol", "effort": "medium"},
+  "fast_preset": {"model": "gpt-6.3-astra", "effort": "medium"},
   "defaults": {
     "effort": "high",
     "model_by_mode": {
-      "implement": "gpt-6.2-sol",
-      "consult": "gpt-6.2-astra",
-      "review": "gpt-6.2-astra",
-      "resume": "gpt-6.2-astra",
-      "research": "gpt-6.2-astra",
-      "critique": "gpt-6.2-astra",
-      "analyze": "gpt-6.2-astra"
+      "implement": "gpt-6.3-astra",
+      "consult": "gpt-6.3-astra",
+      "review": "gpt-6.3-astra",
+      "resume": "gpt-6.3-astra",
+      "research": "gpt-6.3-astra",
+      "critique": "gpt-6.3-astra",
+      "analyze": "gpt-6.3-astra"
     },
     "verbosity_by_mode": {
       "implement": "low",
@@ -37,12 +37,12 @@
     },
     "max_cmds_by_mode": {
       "implement": 0,
-      "research": 24,
-      "analyze": 24,
-      "consult": 12,
-      "critique": 24,
+      "research": 0,
+      "analyze": 0,
+      "consult": 0,
+      "critique": 0,
       "resume": 0,
-      "review_exec": 24,
+      "review_exec": 0,
       "review_native": 0
     },
     "schema_by_mode": {
@@ -55,10 +55,10 @@
     "effort_by_mode": {
       "consult": "high",
       "implement": "high",
-      "review": "max",
+      "review": "high",
       "resume": "high",
       "research": "xhigh",
-      "critique": "max",
+      "critique": "xhigh",
       "analyze": "xhigh"
     },
     "speed_by_mode": {
@@ -70,17 +70,36 @@
       "analyze": "fast"
     },
     "timeout_by_mode": {
+      "consult": 0,
+      "implement": 0,
+      "review": 0,
+      "resume": 0,
+      "research": 0,
+      "critique": 0,
+      "analyze": 0,
+      "default": 0
+    },
+    "stall_timeout_by_mode": {
       "consult": 300,
-      "implement": 1200,
-      "review": 1800,
+      "implement": 600,
+      "review": 600,
       "resume": 600,
-      "research": 1800,
-      "critique": 1800,
-      "analyze": 1800,
-      "default": 1200
+      "research": 600,
+      "critique": 600,
+      "analyze": 600,
+      "default": 600
     }
   },
   "models": {
+    "gpt-6.3-astra": {
+      "supports_ultrafast": false,
+      "downgrade_ultrafast_to": "fast",
+      "supports_verbosity": true,
+      "default_reasoning_summary": "detailed",
+      "low_medium_speed": "fast",
+      "high_speed": "fast",
+      "max_speed": "fast"
+    },
     "gpt-6.2-sol": {
       "supports_ultrafast": false,
       "downgrade_ultrafast_to": "fast",
@@ -116,8 +135,7 @@
       "read_file_threshold": 8,
       "read_file_rearm_delta": 8,
       "read_file_min_tokens": 45000,
-      "read_file_min_ratio": 0.12,
-      "read_spike_tokens": 25000
+      "read_file_min_ratio": 0.12
     },
     "soft_ratio": 0.45,
     "soft_cap_tokens": 240000,

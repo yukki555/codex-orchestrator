@@ -12,16 +12,18 @@ Consult `../codex-orchestrator/references/cli-reference.md` only when using adva
 Execute strictly in order:
 
 1. **Fold-First Check & Targeted Exploration**:
-   * Use bounded `read_file` slices of <= 200 lines and compact read-only checks. Delegate read-only exploration across >= 3 files or any > 20 KB file to built-in `research`.
+   * Start with focused reads and read-only checks. Delegate a scoped question to `research` when an unresolved dependency or uncertain behavior could change the implementation and independent investigation would help.
    * Clarify any major architecture or scope tradeoff with the user before implementing.
    * For changes to visible layout, theme, hierarchy, responsive behavior, or interaction states, apply ../codex-orchestrator/references/frontend-visual-workflow.md before choosing single-task or DAG implementation.
-   * If the task modifies `>= 3` loosely coupled files or `> 200` lines, switch to `/dag` (or native `/swarm` followed by `/review` if mid-flight negotiation is required).
-2. **Author GPT-6.2 Spec (Optional Cross-Model TDD)**:
+   * Default to one `gpt-6.3-astra` worker for a coherent change. Switch to `/dag` only when interfaces and verification are independent and the time saved exceeds coordination and integration costs.
+2. **Author GPT-6.3 Spec (Optional Cross-Model TDD)**:
    * Write `/tmp/codex-orchestrator/<task-id>/spec.md` using `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/references/task-spec-template.md`.
    * For bug fixes or strict algorithmic contracts, use host `--tdd` to verify RED and GREEN and protect the staged tests. See `cli-reference.md` for flags.
 3. **Delegate Implementation (1-Hop First)**:
-   * **Default (1-hop)**: Invoke `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh implement --dir "<repo>" --structured --stdout-mode facts --timeout 1200 --spec /tmp/codex-orchestrator/<task-id>/spec.md --out-dir /tmp/codex-orchestrator/<task-id>/implement` (add `--verify-cmd` / `--verify-preset` and `--protected-path` when host-side Proof-of-Work is desired). `implement` defaults to `gpt-6.2-sol high fast`.
-   * For edits exceeding 100 lines or spanning multiple modules, use `run_codex.sh review --dir "<edited checkout>" --uncommitted --structured` after implementation. Reuse a valid review only after verifying identical baseline, scope, inputs, and actual file contents. Summary statistics alone cannot establish file content equality. Run a new review after edits or if any of these conditions cannot be verified. The review defaults to `gpt-6.2-astra max fast`.
+   * **Default (1-hop)**: Invoke `~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/scripts/run_codex.sh implement --dir "<repo>" --structured --stdout-mode facts --spec /tmp/codex-orchestrator/<task-id>/spec.md --out-dir /tmp/codex-orchestrator/<task-id>/implement` (add `--verify-cmd` / `--verify-preset` and `--protected-path` when host-side Proof-of-Work is desired). `implement` defaults to `gpt-6.3-astra high fast`.
+   * Use `high` for routine work, `xhigh` for complex coherent changes, in-depth review, research, critique, or analysis, and `max` for the hardest architecture, concurrency, or numerical audits. `ultra` and `persistent` are opt-in. Do not nest `ultra` inside an external parallel `/dag`.
+   * The default sandbox is offline `workspace-write`. For local Web/UI tasks, explicitly pass `--sandbox danger-full-access` only when `gpt-6.3-astra` should implement, preview on localhost, and visually verify with `ego-browser` in one loop.
+   * For risky behavior changes, cross-module invariants, or gaps in test evidence, use `run_codex.sh review --dir "<edited checkout>" --uncommitted --structured` after implementation. Reuse a valid review only after verifying identical baseline, scope, inputs, and actual file contents. Summary statistics alone cannot establish file content equality. When review is warranted, rerun it after further edits or if any of these conditions cannot be verified. The review defaults to `gpt-6.3-astra high fast`.
    * Use `codex-worker` for local repair loops (`<= 2` rounds) or noisy local build logs. Route remote SSH/GPU operations to `remote-runner` or `/dispatch`.
    * Never run `implement` in-place against this plugin's own script directory; pass `--worktree` or run from a frozen `/tmp` script copy.
 4. **Layered Independent Verification**:

@@ -6,7 +6,7 @@
 
 **Dual-Brain Engineering, Research, Session Continuity & Multi-Server GPU Orchestration for Google Antigravity**
 
-[![Version](https://img.shields.io/badge/version-v4.5.0-3B82F6?style=flat-square)](./plugin.json)
+[![Version](https://img.shields.io/badge/version-v4.6.0-3B82F6?style=flat-square)](./plugin.json)
 [![Python](https://img.shields.io/badge/python-3.9%2B%20stdlib%20only-10B981?style=flat-square)](#-requirements--installation)
 [![Components](https://img.shields.io/badge/skills-9%20%7C%20agents%202%20%7C%20hooks%203-0F172A?style=flat-square)](#-skills--agents)
 [![Conformance](https://img.shields.io/badge/tests-409%20passing-10B981?style=flat-square)](#-verification--conformance)
@@ -20,7 +20,7 @@
 
 ## Overview
 
-**Codex Orchestrator** (`v4.5.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
+**Codex Orchestrator** (`v4.6.0`) is a zero-dependency **Dual-Brain** plugin for **Google Antigravity** that pairs:
 
 - **Gemini** as **Principal Manager, Corpus Collector & Verifier** — owns specifications, objective artifact inspection, host-side Proof-of-Work, and synthesis.
 - **Local OpenAI Codex CLI** as **Staff Implementer, Independent Reviewer & Red-Team Analyst** — executes scoped patches in isolated worktrees, structured reviews, parallel DAG tasks, and blind critiques.
@@ -33,10 +33,21 @@ The [`bin/codex-orch`](./bin/codex-orch) command provides `run`, `parallel`, `di
 
 ---
 
+## Bundled defaults (v4.6.0)
 
-In v4.5.0, `implement` defaults to `gpt-6.2-sol high fast`, low verbosity, a 1200-second wall timeout, and qualitative execution discipline (no hard command cap). `review` and `critique` use `gpt-6.2-astra max fast`, while `research` and `analyze` use `gpt-6.2-astra xhigh fast`, all with high verbosity and an 1800-second wall timeout. Use `review --tree` for whole-repository review in Git and non-Git directories. `consult` uses `gpt-6.2-astra high fast` with a 300-second timeout. `resume` inherits the prior model and valid effort when available, uses `high` as the effort fallback, and honors explicit `--effort`.
+Workers have no default wall timeout or numerical command budget. The stall timeout measures event inactivity. `resume` inherits the prior model and valid effort when available. The table shows its fallback values. Use `--effort` to override effort, including opt-in `ultra` and `persistent`. Use `review --tree` for whole-repository review in Git and non-Git directories.
 
-Custom profiles can set `effort_by_mode`, `speed_by_mode`, `timeout_by_mode`, `max_cmds_by_mode`, and model-specific `max_speed`. The bundled `stdout_mode_by_mode` uses `facts` for `implement`, `compact` for `review`, `critique`, `research`, `analyze`, and `resume`, and `auto` for `consult` and the default. Short consult replies up to 4096 bytes stay inline. Full receipts remain in `last_message.md` and `summary.json`. Worker receipts and facts output report uncached input for resume decisions. The `context_handoff` defaults use 240K and 340K absolute caps with 45% and 65% ratios, and the read-noise threshold and rearm delta are both 8. [CLI reference](./skills/codex-orchestrator/references/cli-reference.md)
+| Mode | Model | Effort | Speed | Verbosity | Wall timeout | Stall timeout | Command budget |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `implement` | `gpt-6.3-astra` | `high` | `fast` | `low` | 0 s | 600 s | 0 |
+| `consult` | `gpt-6.3-astra` | `high` | `fast` | `medium` | 0 s | 300 s | 0 |
+| `review` | `gpt-6.3-astra` | `high` | `fast` | `high` | 0 s | 600 s | 0 |
+| `critique` | `gpt-6.3-astra` | `xhigh` | `fast` | `high` | 0 s | 600 s | 0 |
+| `research` | `gpt-6.3-astra` | `xhigh` | `fast` | `high` | 0 s | 600 s | 0 |
+| `analyze` | `gpt-6.3-astra` | `xhigh` | `fast` | `high` | 0 s | 600 s | 0 |
+| `resume` | `gpt-6.3-astra` | `high` | `fast` | `medium` | 0 s | 600 s | 0 |
+
+Custom profiles can set `effort_by_mode`, `speed_by_mode`, `timeout_by_mode`, `stall_timeout_by_mode`, `max_cmds_by_mode`, and model-specific `max_speed`. The bundled `stdout_mode_by_mode` uses `facts` for `implement`, `compact` for `review`, `critique`, `research`, `analyze`, and `resume`, and `auto` for `consult` and the default. Short consult replies up to 4096 bytes stay inline. Full receipts remain in `last_message.md` and `summary.json`. Worker receipts and facts output report uncached input for resume decisions. For a 512K context, the default soft and hard handoff thresholds are 290K and 370K tokens. The chain limit is 12 hops. The read-noise threshold and rearm delta are both 8. [CLI reference](./skills/codex-orchestrator/references/cli-reference.md)
 
 ## Key Capabilities
 
@@ -72,7 +83,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **Tier 0** | Main Loop | Single-fact lookups, docs/config edits, or micro-fixes (`<= 10` lines under `strict`, `<= 30` under `CODEX_GUARD_PROFILE=pragmatic`). |
 | **Tier 1** | Direct 1-Hop `run_codex.sh` | Clean single-shot `implement`, `consult`, `review --structured`, `research`, `critique`, or `analyze` with zero subagent hop overhead. |
-| **Tier 2** | Specialized Fan-Out / Isolators | `/dag` (`>= 3` loosely coupled code files), `/dispatch` (multi-server dynamic GPU sweeps), `remote-runner` (multi-turn SSH/sync), `research` (`>= 3` files or `> 20 KiB` comprehension), `codex-worker` (`<= 2` repair rounds / noisy logs), `/research` & `/debate` (parallel slices). |
+| **Tier 2** | Specialized Fan-Out / Isolators | Use `/dag` or parallel research when interfaces and checks are independent and the time saved exceeds coordination and integration costs. Use `research` for targeted exploration, `/debate` for independent critique, `/dispatch` for GPU sweeps, `remote-runner` for multi-turn SSH/sync, and `codex-worker` for repair loops or noisy logs. |
 
 ---
 
@@ -86,7 +97,7 @@ flowchart TD
 | **`/review`** | [`skills/review/SKILL.md`](./skills/review/SKILL.md) | Single-pass structured review of uncommitted Git diffs or the whole repository with `--tree`, with severity-ranked findings (`review-output-schema.json`). |
 | **`/dag`** | [`skills/dag/SKILL.md`](./skills/dag/SKILL.md) | Parallel multi-module Codex workflow with shared contracts, auto-injected sibling ownership table, and `base_oid` patch custody. |
 | **`/dispatch`** | [`skills/dispatch/SKILL.md`](./skills/dispatch/SKILL.md) | Centralized dynamic multi-server GPU scheduler with work-stealing, DAG isolation, co-tenancy safety, live `add-tasks`, and artifact relay. |
-| **`/research`** | [`skills/research/SKILL.md`](./skills/research/SKILL.md) | 4-stage multi-model deep research with frozen source corpus, parallel structured citations, optional blind critique, and source spot-checks. |
+| **`/research`** | [`skills/research/SKILL.md`](./skills/research/SKILL.md) | 4-stage multi-model deep research with frozen source corpus, parallel structured citations, optional Stage 2 synthesis critique that audits successful Stage 1 findings against the corpus, and source spot-checks. |
 | **`/debate`** | [`skills/debate/SKILL.md`](./skills/debate/SKILL.md) | Dual-model blind red-team critique (`P0–P3`) and decision matrix from a de-biased neutral brief. |
 | **`/analyze`** | [`skills/analyze/SKILL.md`](./skills/analyze/SKILL.md) | Structured experiment, log, figure, and paper-code consistency verification over a read-only corpus. |
 | **`/handoff`** | [`skills/handoff/SKILL.md`](./skills/handoff/SKILL.md) | Context telemetry inspection, fail-closed 9-section Handoff Packet generation, and lossless successor conversation launch. |
@@ -136,7 +147,7 @@ SCRIPTS=~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/sc
 
 ```bash
 "$SCRIPTS/run_codex.sh" implement \
-  --dir "/path/to/repo" --worktree --structured --timeout 1200 --stall-timeout 360 \
+  --dir "/path/to/repo" --worktree --structured \
   --verify-cmd '["python3", "-m", "unittest", "discover", "-s", "tests"]' \
   --spec /tmp/codex-orchestrator/task-1/spec.md \
   --out-dir /tmp/codex-orchestrator/task-1/implement
@@ -192,8 +203,8 @@ Designed for real heterogeneous research clusters (e.g., 8×A100 + 8×L20Z acros
 
 - **Guard Hooks (`hooks.json`)**:
   - `codex-delegate-guard` (`PreToolUse`) — routes new code files and substantial code edits through Codex unless the user explicitly opts out.
-  - `codex-read-guard` (`PreToolUse`) — blocks unbounded main-loop reads above `20 KiB` and guides callers to bounded ranges (`<= 450` lines), targeted extraction, or `research`.
-  - `codex-context-handoff` (`PreInvocation` + `Stop`) — tracks dual-constraint model-aware watermarks (`Soft = min(240K, 45% × cpLimit)`, `Hard = min(340K, 65% × cpLimit)`), checkpoint-scoped `read_noise` / `remote_noise` nudges, and optional chain-inherited `auto` handoff.
+  - `codex-read-guard` (`PreToolUse`) — limits unbounded main-loop and subagent reads above `20 KiB` and guides callers to bounded ranges (`<= 450` lines), targeted extraction, or `research`.
+  - `codex-context-handoff` (`PreInvocation` + `Stop`) — tracks checkpoint-scoped read and remote notices and optional automatic handoff (12 hops by default). Below 500K, soft and hard thresholds are `min(240K, 45% × cpLimit)` and `min(340K, 65% × cpLimit)`. From 500K they are `min(290K, 57% × cpLimit)` and `min(370K, 73% × cpLimit)`.
 - **Active Dispatch Continuity**: Detached `remote_dispatch.sh` controllers never block the `/handoff` Quiescence Gate and auto-register in `$PLUGIN_DATA/dispatch_runs.json` so `handoff.sh create` embeds a zero-SSH live `dispatch_runs` summary into Section 9 (or pin specific runs with `--dispatch-run-dir`).
 - **Verification Discipline**: Every delegated run follows **Communication Charter v3.2** ([`user-brief-template.md`](./skills/codex-orchestrator/references/user-brief-template.md)) — inspect `git diff --stat`, key hunks, and host `verification.json` before reading model prose, preserve exact evidence anchors, and strip internal shorthand.
 
@@ -220,7 +231,7 @@ agy plugin validate --strict ~/.gemini/config/plugins/codex-orchestrator
 
 | Path | Role |
 | :--- | :--- |
-| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.5.0`) and brand icon |
+| [`plugin.json`](./plugin.json), [`assets/logo.svg`](./assets/logo.svg) | Antigravity plugin manifest (`v4.6.0`) and brand icon |
 | [`SPEC.md`](./SPEC.md) | Formal behavioral specification (exit codes, patch custody, Proof-of-Work, TDD, handoff, and remote GPU scheduler) |
 | [`TODO.md`](./TODO.md) | Roadmap and milestone tracking |
 | [`hooks.json`](./hooks.json) | Root `PreToolUse` (`codex-delegate-guard`, `codex-read-guard`) and `PreInvocation` + `Stop` (`codex-context-handoff`) registrations |
@@ -252,6 +263,7 @@ To keep `codex-orchestrator` zero-dependency and cloud-agnostic, optional compan
 
 ## Release History
 
+- **`v4.6.0` — GPT-6.3-Astra Native Alignment, Low-Friction Routing & Custody Hardening.** Migrated all modes to `gpt-6.3-astra` with `persistent` effort, zero default wall timeouts, calibrated inactivity watchdogs (`persistent=0`, `max`/`ultra>=1200s`), opt-in `--sandbox danger-full-access` local UI loops, and `approval_policy="never"`; retired legacy `v2.1` size-based DAG splits, default numerical command ceilings, premature-stopping footers, and redundant prose-style schema conditioning; decoupled `--web-search`, `features.apps`, and sandbox safety rules; hardened detached `--add-dir` remapping, chained `resume` schema inheritance, `schema_error`/`turn.failed` Git patch custody, streaming TDD outcome analysis, non-Git allowlist/protected coverage, parallel writable-root overlap checks, unified workflow schema validation (`workflow_results.py`), unified multiline/header/CLI credential redaction, bounded large-file `read_guard` slices, `ByteOffset`-aware non-overlapping read telemetry with single-pass SHA-256 cursor updates, and negated opt-out/shared-storage guard fixes.
 - **`v4.5.0` — Live Monitor Sidecar, Diagnostics & Efficiency.** Added the read-only `codex_monitor` live sidecar UI, `doctor` and `analytics` CLIs, live event/state telemetry, modular conformance test suites, `research`/`analyze` `xhigh` routing with stdout compaction and `resume` effort inheritance, prose-safe handoff secret scanning, chain `resume_mode` inheritance, and unified `research` subagent routing.
 - **`v4.4.0` — Architecture Hardening & Transaction Safety.** Whole-repository review, stricter patch custody and verification, bounded guard reads, durable handoff reconciliation, and remote dispatch recovery.
 - **`v4.3.0` — Full-Power Routing & Budget Telemetry.** Mode-specific model, effort, speed, and command budgets, uncached-input telemetry, and 240K/340K context watermark ceilings.

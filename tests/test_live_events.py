@@ -131,6 +131,8 @@ class LiveEventsTests(TempDirTestCase):
             ("  < Set-Cookie:", "session=canary-set-cookie; Secure"),
             ("\t> Authorization:", "Bearer canary-auth"),
             ("> Proxy-Authorization:", "Basic canary-proxy"),
+            ("Authorization:", "Basic\n  canary-folded-basic"),
+            ("Authorization:", "Bearer\r\n\tcanary-folded-bearer"),
             ("x-api-key:", "canary-api-key"),
             ("X-Sidecar-Token:", "canary-sidecar"),
             ("X-Auth:", "canary-x-auth"),
@@ -149,6 +151,16 @@ class LiveEventsTests(TempDirTestCase):
         self.assertEqual(event["output_preview"], (redacted_headers + filler)[:4096])
         self.assertEqual(event["output_tail"], redacted_headers)
         self.assertEqual(full["output"], redacted_headers + filler + redacted_headers)
+
+    def test_empty_aggregated_output_uses_redacted_output_for_preview_and_full_text(self):
+        output = "error: Cookie: session=SYNTHVALUE\nAPI_KEY=SYNTHVALUE"
+        command = line(item("item.completed", "command_execution", aggregated_output="", output=output))
+        with self.events_file(command) as fd:
+            event, = self.page(fd)["events"]
+            full = live_events.read_command_output(fd, run_id=RUN_ID, start_offset=0, end_offset=len(command))
+        expected = "error: Cookie: [REDACTED]\nAPI_KEY=[REDACTED]"
+        self.assert_fields(event, output_preview=expected, output_bytes=len(output))
+        self.assert_fields(full, output=expected, output_bytes=len(output))
 
     def test_read_command_output_reads_only_selected_span_and_redacts_full_output(self):
         prefix = line({"type": "turn.started"})
@@ -306,6 +318,7 @@ class LiveEventsTests(TempDirTestCase):
             '--token "canary-one with spaces"', "--api-key=canary-two", "--apikey canary-three",
             "--password='canary-four with spaces'", "--passwd canary-five", "--secret canary-six",
             "--auth canary-seven", "--bearer canary-eight", '-H "Authorization: Bearer canary-nine"',
+            '-H "Authorization: Basic\n  canary-folded"', "--header Authorization: Bearer\r\n  canary-folded",
             "--header='Cookie: a=canary-ten; b=canary-eleven'", "-H'X-Api-Key: canary-twelve'",
             '--header "X-Auth: canary-thirteen"', "--header X-Auth: canary-fourteen",
             "export ACCESS_TOKEN='canary-fifteen with spaces'", "OPENAI_API_KEY=canary-sixteen",

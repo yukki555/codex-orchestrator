@@ -12,6 +12,7 @@ import shlex
 import stat
 import tempfile
 import time
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
@@ -351,24 +352,26 @@ def _read_line_arg(args: Mapping[str, object], *keys: str) -> int | None:
     return None
 
 
-def _read_span(args: Mapping[str, object]) -> int | None:
+def _read_interval(args: Mapping[str, object]) -> tuple[int, int | None]:
+    start = max(1, _read_line_arg(args, "StartLine", "start_line", "offset") or 1)
     end = _read_line_arg(args, "EndLine", "end_line")
-    if end is not None:
-        start = _read_line_arg(args, "StartLine", "start_line", "offset")
-        return end - (1 if start is None else start) + 1
-    return _read_line_arg(args, "limit")
+    if end is None:
+        limit = _read_line_arg(args, "limit")
+        if limit is None:
+            return 1, None
+        end = start + limit - 1
+    return start, max(start, end)
 
 
-def _read_size_estimate(path: str, args: Mapping[str, object]) -> tuple[bool, int]:
-    span = _read_span(args)
+def _read_size_estimate(path: str, span: int | None) -> int:
     if span is not None:
-        return False, max(1, span) * 60
+        return span * 60
     try:
         if os.path.isfile(path):
-            return True, os.path.getsize(path)
+            return os.path.getsize(path)
     except OSError:
         pass
-    return True, 0
+    return 0
 
 
 def _is_subagent_bootstrap_row(row: Mapping[str, object]) -> bool:
@@ -441,53 +444,91 @@ class _TranscriptProgress:
     prev_turn_had_read_file: bool = False
     prev_active_tokens: int = -1
     read_file_over_200_count: int = 0
-    seen_read_paths: dict[str, bool] = field(default_factory=dict)
+    seen_read_paths: dict[str, list[list[int | None]]] = field(default_factory=dict)
     invoked_subagents: dict[str, bool] = field(default_factory=dict)
     recent_models: dict[str, bool] = field(default_factory=dict)
     is_subagent: bool = False
     seen_first_line: bool = False
 
 
-_CURSOR_VERSION = 2
+_CURSOR_VERSION = 4
 _CURSOR_MAX_BYTES = 1024 * 1024
 
 
-def _cursor_identity(stream, offset, info):
-    stream.seek(0)
-    digest = hashlib.sha256()
-    remaining = offset
-    chunk = b""
+def _extend_digest(stream, digest, start, end):
+    if start == end:
+        return digest.hexdigest()
+    stream.seek(start)
+    remaining = end - start
     while remaining > 0:
         chunk = stream.read(min(remaining, 65536))
         if not chunk:
-            return {}
+            return None
         digest.update(chunk)
         remaining -= len(chunk)
-    if not chunk.endswith(b"\n"):
-        return {}
-    return dict(st_dev=info.st_dev, st_ino=info.st_ino, offset=offset,
-                content_sha256=digest.hexdigest())
+    return digest.hexdigest() if chunk.endswith(b"\n") else None
+
+
+def _valid_intervals(intervals):
+    if not isinstance(intervals, list) or not intervals:
+        return False
+    previous_offset, previous_end = -1, 0
+    for interval in intervals:
+        if not isinstance(interval, list) or len(interval) != 3:
+            return False
+        offset, start, end = interval
+        if (type(offset) is not int or offset < 0 or type(start) is not int or start < 1
+                or not ((start == 1 and end is None) or (type(end) is int and end >= start))
+                or offset < previous_offset
+                or (offset == previous_offset and (previous_end is None or start <= previous_end + 1))):
+            return False
+        previous_offset, previous_end = offset, end
+    return True
+
+
+def _record_read(intervals, offset, start, end):
+    """Coalesce adjacent slices, counting only actual overlap at the same byte origin."""
+    first = bisect_left(intervals, [offset, start])
+    if first and intervals[first - 1][0] == offset:
+        previous_end = intervals[first - 1][2]
+        if previous_end is None or previous_end >= start - 1:
+            first -= 1
+    duplicate = False
+    stop = first
+    while stop < len(intervals):
+        origin, left, right = intervals[stop]
+        if origin != offset or (end is not None and left > end + 1):
+            break
+        duplicate |= (end is None or left <= end) and (right is None or start <= right)
+        start = min(start, left)
+        end = None if end is None or right is None else max(end, right)
+        stop += 1
+    intervals[first:stop] = [[offset, start, end]]
+    return duplicate
 
 
 def _resume_transcript(stream, cursor, info, tail_bytes):
     offset = cursor.get("offset")
-    if (cursor.get("version") != _CURSOR_VERSION or cursor.get("tail_bytes") != tail_bytes
-            or type(offset) is not int or not 0 < offset < info.st_size
-            or cursor.get("st_dev") != info.st_dev or cursor.get("st_ino") != info.st_ino):
-        return 0, _TranscriptProgress()
-    identity = _cursor_identity(stream, offset, info)
+    digest = hashlib.sha256()
     saved = cursor.get("progress")
     defaults = vars(_TranscriptProgress())
-    if (not identity or any(cursor.get(key) != val for key, val in identity.items())
+    if (cursor.get("version") != _CURSOR_VERSION or cursor.get("tail_bytes") != tail_bytes
+            or type(offset) is not int or not 0 < offset < info.st_size
+            or cursor.get("st_dev") != info.st_dev or cursor.get("st_ino") != info.st_ino
             or not isinstance(saved, dict) or saved.keys() != defaults.keys()
             or any(type(saved[key]) is not type(val) for key, val in defaults.items())
             or not -1 <= saved["step_offset"] < offset
             or any(value < 0 for key, value in saved.items()
                    if type(value) is int and key not in ("step_index", "step_offset", "prev_active_tokens"))
             or any(not isinstance(key, str) or value is not True
-                   for mapping in saved.values() if isinstance(mapping, dict) for key, value in mapping.items())):
-        return 0, _TranscriptProgress()
-    return offset, _TranscriptProgress(**saved)
+                   for name in ("invoked_subagents", "recent_models") for key, value in saved[name].items())
+            or any(not isinstance(key, str) or not _valid_intervals(intervals)
+                   for key, intervals in saved["seen_read_paths"].items())):
+        return 0, _TranscriptProgress(), digest
+    content_hash = _extend_digest(stream, digest, 0, offset)
+    if not content_hash or cursor.get("content_sha256") != content_hash:
+        return 0, _TranscriptProgress(), hashlib.sha256()
+    return offset, _TranscriptProgress(**deepcopy(saved)), digest
 
 
 def _tool_call_id(row: dict) -> str:
@@ -539,13 +580,15 @@ def read_transcript_telemetry(
                     progress.read_file_count += 1
                     progress.reads_since_last_research += 1
                     progress.prev_turn_had_read_file = True
+                    start, end = _read_interval(args)
                     if read_path:
-                        progress.read_file_duplicate_count += read_path in progress.seen_read_paths
-                        progress.seen_read_paths[read_path] = True
-                    unbounded, estimated_bytes = _read_size_estimate(read_path, args)
-                    progress.read_file_over_200_count += (_read_span(args) or 0) > 200
-                    progress.read_file_unbounded_count += unbounded
-                    progress.read_file_est_bytes += estimated_bytes
+                        intervals = progress.seen_read_paths.setdefault(read_path, [])
+                        offset = _read_line_arg(args, "ByteOffset", "byte_offset") or 0
+                        progress.read_file_duplicate_count += _record_read(intervals, offset, start, end)
+                    span = None if end is None else end - start + 1
+                    progress.read_file_over_200_count += (span or 0) > 200
+                    progress.read_file_unbounded_count += end is None
+                    progress.read_file_est_bytes += _read_size_estimate(read_path, span)
             elif call_name == "invoke_subagent":
                 type_name = args.get("TypeName", args.get("type_name", args.get("typeName", "")))
                 subagent = _unquote_tool_arg(type_name).strip().lower()
@@ -563,7 +606,7 @@ def read_transcript_telemetry(
                 info = os.fstat(stream.fileno())
                 end = info.st_size
                 tail_start = max(0, end - tail_bytes)
-                offset, progress = _resume_transcript(stream, cursor or {}, info, tail_bytes)
+                offset, progress, digest = _resume_transcript(stream, cursor or {}, info, tail_bytes)
                 resume_offset = offset
                 stream.seek(offset)
                 planner_markers = (b"CHECKPOINT", b"PLANNER_RESPONSE", b"\\u")
@@ -600,13 +643,16 @@ def read_transcript_telemetry(
                         continue
                     if kind in ("CHECKPOINT", "PLANNER_RESPONSE"):
                         if kind == "PLANNER_RESPONSE":
+                            if not complete_line and cursor_progress is not None:
+                                # An unterminated planner cannot replace the last replay boundary.
+                                progress.seen_read_paths = deepcopy(progress.seen_read_paths)
                             commit_pending_calls()
                             # Prior results are committed, but replay this planner and its results.
                             if cursor is not None and row_offset and complete_line:
                                 cursor_offset, cursor_progress = row_offset, vars(progress).copy()
                                 # These maps only add keys until the next checkpoint replaces them.
                                 cursor_lengths = {key: len(cursor_progress[key]) for key in
-                                                  ("seen_read_paths", "invoked_subagents", "recent_models")}
+                                                  ("invoked_subagents", "recent_models")}
                         pending_calls = []
                         pending_ids = {}
                         pending_has_read = False
@@ -681,14 +727,19 @@ def read_transcript_telemetry(
                 if cursor is not None:
                     cursor.clear()
                     if cursor_progress is not None:
-                        identity = _cursor_identity(stream, cursor_offset, info)
+                        content_hash = _extend_digest(stream, digest, resume_offset, cursor_offset)
                         final_info = os.fstat(stream.fileno())
-                        if identity and (final_info.st_size, final_info.st_mtime_ns, final_info.st_ctime_ns) == (
+                        if content_hash and (final_info.st_size, final_info.st_mtime_ns, final_info.st_ctime_ns) == (
                             info.st_size, info.st_mtime_ns, info.st_ctime_ns
                         ):
                             for key, length in cursor_lengths.items():
                                 cursor_progress[key] = dict.fromkeys(islice(cursor_progress[key], length), True)
-                            cursor.update(identity, version=_CURSOR_VERSION, tail_bytes=tail_bytes,
+                            # The final planner's calls are replayed, so keep them out of the saved intervals.
+                            cursor_progress["seen_read_paths"] = {
+                                key: ranges.copy() for key, ranges in cursor_progress["seen_read_paths"].items()
+                            }
+                            cursor.update(st_dev=info.st_dev, st_ino=info.st_ino, offset=cursor_offset,
+                                          content_sha256=content_hash, version=_CURSOR_VERSION, tail_bytes=tail_bytes,
                                           progress=cursor_progress)
                 commit_pending_calls()
     except FileNotFoundError:
@@ -1014,8 +1065,9 @@ def read_conversation_telemetry(
                 cursor = saved
     except (OSError, ValueError, RecursionError):
         pass
+    previous = cursor.copy()
     result = read_transcript_telemetry(transcript_path, cursor=cursor)
-    if write_cursor and cursor:
+    if write_cursor and cursor and cursor != previous:
         try:
             if cursor_path is None:
                 state_path = state_file_path(conversation_id, environ=environ)

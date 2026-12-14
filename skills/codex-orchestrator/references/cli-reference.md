@@ -6,7 +6,8 @@
 * To use the optional `co` alias, run `mkdir -p ~/.local/bin` and `ln -sf "$PWD/bin/codex-orch" ~/.local/bin/co` from the plugin root with `~/.local/bin` on `PATH`.
 * `codex-orch run --mode <M>` is an alias for `codex-orch run <M>`. In a Git run with `--worktree`, pass `--keep-worktree` to retain the temporary worktree for post-run inspection.
 * For structured review of a non-Git directory, use `codex-orch run review --dir <DIR> --structured --prompt "<scope>"`. Use `review --tree` to review the whole repository in a Git or non-Git directory. It uses read-only exec and records `review_target: "tree"` in the summary. Non-Git Proof-of-Work uses a filesystem baseline instead of Git commit/tree identifiers.
-* Use `--allow-shared-non-git` on `parallel` only when explicitly opting into shared-directory execution for non-Git jobs. Shared execution requires coordination between writers.
+* Concurrent non-Git implementations require `--allow-shared-non-git`. All concurrent writers need disjoint in-place targets and external `--add-dir` roots. Use `--max-parallel 1` for overlapping roots.
+* Apply a parallel patch only when `ready_to_apply` is true and its group provides `merge_check[].apply_command`. Worker or verification failure, missing custody, overlapping files and incomplete verdicts (`blocked` or `needs_review`) suppress all apply commands.
 
 ## Local Attempt Analytics
 
@@ -30,26 +31,37 @@ Exit `0` means all checks were `ok` or `advisory`. Exit `1` means a required che
 
 ## Declarative Profiles, Proof-of-Work & Opt-In Independent TDD
 
-The v4.5.0 defaults come from [`config/profiles.json`](../config/profiles.json). Override them with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`. The `max_cmds_by_mode` map distinguishes native and exec review.
+The v4.6.0 defaults come from [`config/profiles.json`](../config/profiles.json). Override them with `--profiles-file` or `CODEX_ORCH_PROFILES_FILE`. The `max_cmds_by_mode` map distinguishes native and exec review.
 
-| Mode | Model | Effort | Speed | Verbosity | Wall timeout | Command budget |
-| --- | --- | --- | --- | --- | --- | --- |
-| `implement` | `gpt-6.2-sol` | `high` | `fast` | `low` | 1200 s | 0 (qualitative discipline) |
-| `consult` | `gpt-6.2-astra` | `high` | `fast` | `medium` | 300 s | 12 (soft guideline) |
-| `review` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 24 for exec (soft guideline), 0 for native |
-| `critique` | `gpt-6.2-astra` | `max` | `fast` | `high` | 1800 s | 24 (soft guideline) |
-| `research`, `analyze` | `gpt-6.2-astra` | `xhigh` | `fast` | `high` | 1800 s | 24 (soft guideline) |
-| `resume` | Prior model, or `gpt-6.2-astra` | Prior effort, or high | Model capability | `medium` | 600 s | 0 (qualitative discipline) |
+The `resume` row shows fallback values when no prior model or effort is available.
 
-`effort_by_mode` falls back to `defaults.effort`. For `resume`, `prior_effort` comes from the prior summary. Missing, empty, `inherit`, or invalid values use the bundled `resume` default of `high`. Explicit `--effort` overrides the recovered effort. `--fast` and an explicit Codex `--profile` take precedence over prior model and effort. With no other overrides, `--fast` selects `gpt-6.2-sol medium fast` and `--profile` inherits routing.
+| Mode | Model | Effort | Speed | Verbosity | Wall timeout | Stall timeout | Command budget |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `implement` | `gpt-6.3-astra` | `high` | `fast` | `low` | 0 s | 600 s | 0 |
+| `consult` | `gpt-6.3-astra` | `high` | `fast` | `medium` | 0 s | 300 s | 0 |
+| `review` | `gpt-6.3-astra` | `high` | `fast` | `high` | 0 s | 600 s | 0 |
+| `critique` | `gpt-6.3-astra` | `xhigh` | `fast` | `high` | 0 s | 600 s | 0 |
+| `research` | `gpt-6.3-astra` | `xhigh` | `fast` | `high` | 0 s | 600 s | 0 |
+| `analyze` | `gpt-6.3-astra` | `xhigh` | `fast` | `high` | 0 s | 600 s | 0 |
+| `resume` | `gpt-6.3-astra` | `high` | `fast` | `medium` | 0 s | 600 s | 0 |
 
-Under the default isolated config, the bundled profiles request `model_reasoning_summary="detailed"` for `gpt-6.2-sol` and `gpt-6.2-astra`, as verified with `codex-cli 0.172.0`. Use `-c 'model_reasoning_summary="none"'` to disable the request or pass `"auto"`, `"concise"`, or `"detailed"` explicitly. The wrapper also omits the default with `--use-user-config`, `--profile`, `--with-mcp`, or `-c` overrides of `model` or `model_provider`. Resume requires an explicit `--model` or a model recovered from verified prior metadata. `codex_monitor` shows completed, non-empty reasoning summaries under `思考` in the live stream.
+All modes, including both review engines, default to no numerical command target. Exec prompts include qualitative guidance. In exec modes a positive `--max-cmds N` adds a soft batching target. Explicit `--max-cmds 0` omits execution guidance while retaining sandbox rules, cleanup instructions where applicable, and protected paths. Native review takes no prompt. A positive `--max-cmds` there only records budget telemetry and leaves the review engine unchanged.
+
+Use `high` for routine work, `xhigh` for complex coherent changes, in-depth review, research, critique, or analysis, and `max` for the hardest architecture, concurrency, or numerical audits. `ultra` and `persistent` are opt-in. Do not nest `ultra` inside an external parallel `/dag`.
+
+`effort_by_mode` falls back to `defaults.effort`. For `resume`, `prior_effort` comes from the prior summary when the model is unchanged. Model switches and missing, empty, `inherit`, or invalid effort values use the bundled `resume` default of `high`. Explicit `--effort` overrides the recovered effort. `--fast` and an explicit Codex `--profile` take precedence over prior model and effort. With no other overrides, `--fast` selects `gpt-6.3-astra medium fast` and `--profile` inherits routing.
+
+The wrapper sets `web_search="disabled"` unless `--web-search` enables native search. Search leaves shell sandbox restrictions in place. Isolated runs set `features.apps=false` independently of search unless the caller supplies `-c features.apps=...`. With `--use-user-config`, `--profile`, or `--with-mcp`, the wrapper leaves the apps setting to the caller.
+
+Under the default isolated config, the bundled profiles request `model_reasoning_summary="detailed"` for `gpt-6.3-astra`, `gpt-6.2-sol`, and `gpt-6.2-astra`, as verified with `codex-cli 0.177.3`. Use `-c 'model_reasoning_summary="none"'` to disable the request or pass `"auto"`, `"concise"`, or `"detailed"` explicitly. The wrapper also omits the default with `--use-user-config`, `--profile`, `--with-mcp`, or `-c` overrides of `model` or `model_provider`. On resume, the default reasoning summary requires an explicit `--model` or a model recovered from verified prior metadata. `codex_monitor` shows completed, non-empty reasoning summaries under `思考` in the live stream.
 
 `speed_by_mode` applies in normal routing when the caller leaves both model and effort implicit and the mode has an entry. The bundled profile has no `resume` speed entry. With implicit speed, an explicit `--model` or `--effort`, or a mode without a speed entry, routes through the resolved model's `low_medium_speed`, `high_speed`, or `max_speed` for the resolved effort. An implicit `max_speed` of `default`, including when `max_speed` is omitted, leaves out `service_tier`. Explicit `--speed default` emits `-c service_tier="default"`.
 
-`timeout_by_mode` falls back to its `default` entry, then to 0 when the map or entry is absent. In the single runner, `--timeout 0` disables the wall timeout unless a trusted repository contract sets `max_timeout_s`, which still applies. In the parallel runner, an omitted timeout or a value of 0 delegates to each worker's single-runner timeout policy.
+`timeout_by_mode` and `stall_timeout_by_mode` each fall back to their `default` entry, then to 0 if absent. The bundled wall timeout is 0. In parallel runs, omitting both the task timeout and `--timeout` keeps the worker’s mode default. Explicit `--timeout 0` is forwarded and disables the wall limit. In both runners a trusted `max_timeout_s` still caps the run.
 
-Worker summaries report `tokens.uncached_input` as `max(0, input - cached)` when both counts are integers. Facts output includes `uncached=<N>` when measurable. Resume warns at 500,000 uncached input tokens or after a wall or stall timeout. Older summaries use input minus cached when available, with raw input as the fallback.
+An explicit `--stall-timeout` takes precedence, including 0 to disable inactivity checks. Otherwise routed `persistent` sets the stall timeout to 0. Routed `max` and `ultra` raise a positive mode default to at least 1,200 seconds. A later raw `-c model_reasoning_effort=...` overrides the effort sent to Codex. The wrapper keeps its routed effort and timers, so use `--effort` to change the implicit stall timeout.
+
+Worker summaries sum `input_tokens - cached_input_tokens` across completed turns. Each turn reporting input must include a cache count between zero and that turn’s input. An incomplete or inconsistent pair leaves `tokens.uncached_input` null and facts output shows `uncached=unknown`. Resume warns at 500,000 uncached input tokens, 1,500,000 cumulative input tokens, or after a wall or stall timeout. Older summaries use input minus cached when available, with raw input as the fallback.
 
 `CODEX_ORCH_TRANSPORT=auto` (the default) selects the HTTPS-only `openai_http` provider for new runs when the effective proxy is loopback and `NO_PROXY` or `no_proxy` does not bypass both `chatgpt.com` and `api.openai.com`. Set `https` to select it without a loopback proxy or `default` to keep Codex's default transport selection. The proxy and certificate environment pass through unchanged. An explicit Codex profile or provider takes precedence. Resume reuses `openai_http` when the prior summary or, for an external thread ID, the local rollout records that provider.
 
@@ -58,7 +70,7 @@ Worker summaries report `tokens.uncached_input` as `max(0, input - cached)` when
 * **Host-Side Proof-of-Work (`--verify-cmd` / `--verify-preset` / `--allowed-path` / `--protected-path`)**. Enforces path policies (exit `5` on violation) and writes host evidence to `verification.json` (exit `6` on failure). For Git, verification runs on a reconstructed candidate worktree. Pass `--verify-isolate-home` to run verification with a temporary private home. The report records `trust_mode` and `home_isolated`.
 * **Opt-In Cross-Model Independent TDD (`--tdd`)**. For Git-backed bug fixes and algorithmic contracts, supply a host test command with `--verify-cmd` or select a supported `--verify-preset`.
   1. Freeze an immutable `test_snapshot` (`base_oid -> test_snapshot_commit`). Use `--tdd-test-dir <DIR>` to overlay staged repo-relative tests or use repeatable `--tdd-test-path <GLOB>` to protect existing tests. Add `--tdd-from-working-tree` with `--tdd-test-path` to freeze matching tests from the caller's working tree. This option is mutually exclusive with `--tdd-test-dir`.
-  2. Verifies **true RED** before launching Codex (exit `4` if tests pass, collect 0 tests, or hit `ImportError`/`SyntaxError`).
+  2. Verify **RED** before launching Codex. A collected test must fail or report an execution error with a nonzero exit. Empty suites and collection or import failures fail the gate with exit `4`.
   3. Runs fresh Codex `implement` relative to `test_snapshot_commit` with frozen tests enforced in `protected_paths` (exit `5` on any add/edit/delete/rename of protected tests).
   4. Reconstructs combined candidate tree (`base_oid -> final_tree_oid`) and verifies **true GREEN** with collected tests, no reported failures or errors, consistent zero exit status, and zero unexpected skips (exit `6` on failure). Use `--tdd-allow-skips` to permit skips.
 
@@ -68,27 +80,27 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 
 | Wrapper `status` | Wrapper `exit_code` | Condition |
 | :--- | ---: | :--- |
-| `ok` | `0` | Child exited `0`, no cancellation/timeout/quota failure, requested schema valid, path policies clean, custody verified, and host verification (if requested) passed. |
+| `ok` | `0` | Child exited `0`, no terminal `turn.failed` or cancellation/timeout/quota failure, requested schema valid, path policies clean, custody verified, and host verification (if requested) passed. |
 | Usage / Preflight error | `2` | Invalid CLI args, unreadable/unsupported `--schema` keyword, invalid trusted `.codex-orchestrator.json` (e.g. forbidden `before_run` hook), unreadable explicit config/rules, bidirectional self-hosting guard hit, or `--dirty-policy fail` on dirty checkout. **Must exit before creating `--out-dir`.** |
 | `schema_error` | `3` | Child exited `0` but `last_message.md` failed JSON or JSON Schema validation when `--structured`/`--schema` was requested. |
-| `tdd_red_failed` | `4` | Opt-in `--tdd` Stage RED did not produce a genuine collected assertion failure (rejects `Ran 0 tests`, `collected 0 items`, `ImportError`, `ModuleNotFoundError`, `SyntaxError`, `ERROR collecting`, or exit `0`). |
-| `protected_path_violation` / `scope_violation` | `5` | Worker added, modified, deleted, or renamed a file matching `protected_paths` (including frozen TDD tests) or outside non-empty `allowed_paths`. Worktree is preserved. |
-| `verification_failed` | `6` | Host-side Proof-of-Work (`--verify-cmd`/`--verify-preset`) or TDD Stage GREEN failed (non-zero exit, tree mismatch, 0 collected tests, or unexpected skips without `--tdd-allow-skips`). |
+| `tdd_red_failed` | `4` | RED requires a nonzero exit and a genuine failure or execution error in a collected test. Exit `0`, empty suites, collection failures and import or syntax errors before execution fail this gate. |
+| `protected_path_violation` / `scope_violation` | `5` | Worker added, modified, deleted, or renamed a file matching `protected_paths` (including frozen TDD tests) or outside non-empty `allowed_paths`. Managed worktrees are preserved. |
+| `verification_failed` | `6` | Host-side Proof-of-Work (`--verify-cmd`/`--verify-preset`) or TDD Stage GREEN failed (non-zero exit, tree mismatch, empty suites, reported failures or errors, or unexpected skips without `--tdd-allow-skips`). |
 | `ls_api_unreachable` | `7` | The Language Server was unavailable or refused the request without an ambiguous create outcome. The validated packet, manifest, and fallback prompt remain on disk. |
 | `create_outcome_unknown` | `7` | A successor creation request may have reached the Language Server and reconciliation could not confirm the result. The artifacts and pending attempt are retained for reconciliation. |
 | `paused_quota` | Nonzero child exit code | The wrapper preserves the child exit code when `stderr` or a JSONL `error`/`turn.failed` event indicates a quota or rate-limit failure. Callers should check `status == "paused_quota"`. |
 | `timeout` | `124` | Hard monotonic wall timeout (`--timeout`) expired and triggered process-tree cleanup. |
-| `stall_timeout` | `125` | Opt-in monotonic event inactivity timeout (`--stall-timeout`) expired and triggered process-tree cleanup. |
+| `stall_timeout` | `125` | Event inactivity timeout expired and triggered process-tree cleanup. Use `--stall-timeout 0` to disable it. |
 | `cancelled` | `128 + signal` | Wrapper/supervisor received `SIGTERM`/`SIGINT`, triggered process-tree cleanup, and failed closed even if the child exited `0`. |
-| `error` | child exit code / `1` | Child exited non-zero, custody check failed, or fresh matching `summary.json` / `invocation_id` missing. |
+| `error` | child exit code / `1` | Child exited non-zero, reported terminal `turn.failed` without a later `turn.completed` (wrapper exit `1` even on child exit `0`), custody check failed, or fresh matching `summary.json` / `invocation_id` missing. |
 
 * **Immutable Attempt History**: Every run records immutable files under `<out-dir>/attempts/attempt-NNN/` and atomically publishes top-level `summary.json` last (`resume` discovery ignores `attempts/*/`).
 * **Bounded Stdout (`--stdout-mode auto|compact|facts|full`)**. `stdout_mode_by_mode` selects `facts` for `implement`, `compact` for `review`, `critique`, `research`, `analyze`, and `resume`, and `auto` for `consult` and the default. `facts` reports structural counts, severity and verification rollups, and artifact pointers. `auto` compacts responses larger than 4096 bytes. Bounded previews preserve full receipts in `last_message.md` and `summary.json`. Mid-flight agent messages are available in the failure summary on disk.
 * **Self-Hosting Safety**: Both `.sh` shims invoke `exec python3 -I -B` and refuse in-place `implement` targeting `scripts/` without `--worktree`.
 
-## Context Telemetry & Native Session Handoff (`/handoff`, `v4.5`)
+## Context Telemetry & Native Session Handoff (`/handoff`, `v4.6`)
 
-* **Dual-Constraint Performance Thresholds (`config/profiles.json` `context_handoff`)**: Resolves Antigravity platform truncation limits (`cpLimit`: Gemini 4 / Orchestrator `512K`, Claude 5.5 / Gemini 3.8 `256K`, Claude 4.6 `160K`, Gemini 3.1 Pro `128K`, GPT-OSS `80K`; Orchestrator dual-model threads take the conservative minimum) and computes `Soft = min(240K, 45% × cpLimit)`, `Hard = min(340K, 65% × cpLimit)`, and `Emergency = 80% × cpLimit` (overridable via `CODEX_HANDOFF_*` env vars).
+* **Handoff thresholds** use the lowest context limit (`cpLimit`) seen since the checkpoint. Below 500K, soft and hard thresholds are `min(240K, 45% × cpLimit)` and `min(340K, 65% × cpLimit)`. At 500K and above, they are `min(290K, 57% × cpLimit)` and `min(370K, 73% × cpLimit)`, giving 290K and 370K for a 512K context. Emergency is 80% in both cases. The default chain limit is 12 hops.
 * **Native Lifecycle Hook (`codex-context-handoff` in `hooks.json`)**: Fail-open `PreInvocation` + `Stop` guard (`hook_context_guard.py`, `timeout: 5s`) shares `$ANTIGRAVITY_APP_DATA_DIR/plugin_data/codex-orchestrator/handoff_state` with `handoff.sh`, skips child subagents, resets on `/compact` (`checkpoint_epoch`), fires each band at most once per epoch (omitting `systemMessage.metadata` by default to avoid Antigravity `v2.35.1`'s `ScrubInternalFields` map panic; opt in via `CODEX_HANDOFF_HOOK_METADATA=1`), guards against post-handoff split-brain edits, and supports `CODEX_HANDOFF_MODE=propose|auto|off` (`Stop` nudge active only in effective `auto` mode with `fullyIdle == true` and `continuationActive == false`).
 * **Lossless Handoff CLI (`scripts/handoff.sh`)**: `inspect` reads live transcript telemetry; `validate` & `create` enforce the 8-section Handoff Packet contract (`references/handoff-packet-template.md`), verify referenced paths & Git conflict-free status, redact/block secrets, append deterministic `## 9. Deterministic Runtime Snapshot`, preserve `projectId` / `environmentId` / `conversationGroupId` / active model (with tier fallback), enforce `max_hops` and per-epoch idempotency, and fall back cleanly with exit `7` (`ls_api_unreachable`) if local LS RPC is sandbox-blocked.
 * **Noise nudges** use the same transcript scan and fire at most once per checkpoint epoch for each type. The default read threshold and rearm delta are both 8. Configure thresholds in `context_handoff.noise_nudge` and toggle them with `CODEX_NOISE_NUDGE`. They remain available with `CODEX_HANDOFF_MODE=off`.
@@ -99,7 +111,7 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 | Model | cpLimit |
 | --- | ---: |
 | Gemini 4 / Orchestrator | 512K |
-| Claude 5.5 / Gemini 3.8 | 256K |
+| Claude 5.5 / Gemini 3.8 Flash | 256K |
 | Claude 4.6 | 160K |
 | Gemini 3.1 Pro | 128K |
 | GPT-OSS | 80K |
@@ -114,13 +126,13 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 | `CODEX_ORCH_VERIFY_ISOLATE_HOME` | Set to `1` to run host verification with a temporary private home. |
 | `CODEX_ORCH_ALLOW_INPLACE_SELF_EDIT` | Set to `1` to permit in-place implementation edits to the plugin checkout. |
 | `CODEX_HANDOFF_ALLOW_NONLOCAL_LS` | Set to `1` to allow a non-loopback `ANTIGRAVITY_LS_ADDRESS`. |
-| `CODEX_GUARD_PROFILE` | Select the default `strict` edit limit or opt into `pragmatic`. |
+| `CODEX_GUARD_PROFILE` | Defaults to `pragmatic` (30 changed lines, 80 for eligible static UI files). Choose `strict` for a 10-line limit. |
 | `CODEX_GUARD_ALLOW_TMP_SCRIPTS` | Set to `0` to apply the edit guard to scripts in temporary paths that it otherwise exempts. |
 | `CODEX_GUARD_STRICT_PAYLOAD` | Set to `1` to deny invalid hook payloads. Diagnostics go to stderr. |
 | `CODEX_HANDOFF_MODE` | Select `propose`, `auto`, or `off`. |
 | `CODEX_HANDOFF_SOFT_TOKENS`, `CODEX_HANDOFF_HARD_TOKENS` | Override the respective thresholds with positive token counts. |
 | `CODEX_HANDOFF_SOFT_RATIO`, `CODEX_HANDOFF_HARD_RATIO` | Set the respective ratios to values in `(0, 1)`. |
-| `CODEX_HANDOFF_MAX_HOPS` | Override the default chain limit of five hops with a positive integer. |
+| `CODEX_HANDOFF_MAX_HOPS` | Override the default chain limit of 12 hops with a positive integer. |
 | `CODEX_HANDOFF_MODEL` | Set the successor model explicitly. |
 | `CODEX_HANDOFF_ARCHIVE_OLD` | Set to `1` to archive the old conversation after success when the user authorized archiving. |
 | `CODEX_HANDOFF_HOOK_METADATA` | Set to `1` to opt into hook metadata on compatible hosts. |
@@ -130,7 +142,9 @@ The runners use the exit codes below. For handoff, exit `7` means the local conv
 | `CODEX_READ_GUARD_MAX_SPAN_LINES` | Set a positive maximum bounded span (default 450 lines). |
 | `CODEX_READ_GUARD_MAX_SLICE_BYTES` | Set a positive maximum measured slice size in bytes (default 32768). |
 
-The read guard allows handoff packets, media and binary files, and child subagent reads. A positive `ByteOffset` permits continuation if the remaining bytes fit the slice limit or a bounded line range from that offset can be verified to fit it. Users can explicitly request “全文读取” to allow a full read. Direct-read notices can fire after a count and model-relative token threshold or a single read-associated spike. A second notice can fire if direct reads continue beyond the rearm threshold, including after a research invocation.
+The read guard applies to the main loop and child subagents. It exempts handoff packets, media, binary files and recognized run artifacts. A positive `ByteOffset` permits continuation if the remaining bytes fit the slice limit or a bounded range from that offset fits. Users can explicitly request “全文读取” to allow a full read.
+
+Before research, direct-read notices require eight reads, at least `min(45,000, 12% × cpLimit)` active tokens and either a slice over 200 lines or at least 64 KiB of estimated reads. The second notice requires eight more reads and the same volume condition. After research, six more reads can trigger a notice with sufficient active tokens, 32 KiB of estimated reads or two duplicates. Children receive a separate notice after four duplicate reads or twelve reads totaling at least 64 KiB.
 
 For self-hosted changes, invoke the installed runner with `implement --dir "<plugin-repo>" --worktree`, keeping `--spec` and `--out-dir` outside the target checkout. Inspect the isolated candidate and its verification before applying the patch.
 
@@ -158,7 +172,7 @@ Per-run commands accept one of `--run-dir <dir>`, `--run <id-or-prefix>`, or `--
 | `requeue --task <id>\|--failed` | Requeues a selected task or failed tasks. |
 | `cancel --task <id>\|--all` | Cancels a selected task or all tasks. |
 | `logs --task <id> [--lines 60] [--format text\|json]` | Returns a bounded task log tail. |
-| `wait [--until change\|terminal] [--timeout 1800] [--poll-interval 15]` | Waits for a state change or a terminal run. |
+| `wait [--until change\|terminal] [--timeout <seconds>] [--poll-interval 15]` | Waits for a state change or a terminal run. The dispatch wait timeout defaults to 1800 seconds. |
 | `host-set --host <id> --ssh-target <target> [--ssh-port <port>]` | Updates the host SSH endpoint for the run. |
 | `add-tasks --tasks <file.json> [--auto-resume]` | Validates and appends tasks under lock and can resume the controller. |
 | `receipt --task <id> [--artifact <REL>...]` | Emits task evidence with `codex-rsi` v2 transfer-manifest interop. |
@@ -183,7 +197,7 @@ SCRIPTS=~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/sc
 
 # 1. Default 1-hop structured implementation with host-side Proof-of-Work
 "$SCRIPTS/run_codex.sh" implement \
-  --dir "/path/to/repo" --structured --timeout 1200 --stall-timeout 360 \
+  --dir "/path/to/repo" --structured \
   --verify-cmd '["python3", "-m", "unittest", "discover", "-s", "tests"]' \
   --spec /tmp/codex-orchestrator/task-1/spec.md \
   --out-dir /tmp/codex-orchestrator/task-1/implement
@@ -200,7 +214,7 @@ SCRIPTS=~/.gemini/config/plugins/codex-orchestrator/skills/codex-orchestrator/sc
 # 3. Parallel DAG implementation with auto ownership table, custody check & combined Proof-of-Work
 "$SCRIPTS/run_codex_parallel.sh" \
   --out-dir /tmp/codex-orchestrator/topic-1/stage1 \
-  --mode implement --structured --max-parallel 3 --timeout 1200 \
+  --mode implement --structured --max-parallel 3 \
   --verify-preset unit --dir "/path/to/repo" \
   --manifest /tmp/codex-orchestrator/topic-1/manifest.json
 

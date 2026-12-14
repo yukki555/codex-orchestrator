@@ -397,6 +397,7 @@ def run_supervised(
 
         child_env = build_child_env(inherit_all=inherit_env)
         child_env.pop(PROCESS_REGISTRY_ENV, None)
+        child_env.pop("CODEX_ORCH_PARENT_CUSTODY", None)
         start_mono = last_activity_mono = time.monotonic()
         registry = process_registry if process_registry is not None else os.environ.get(PROCESS_REGISTRY_ENV)
         launch_options = dict(stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

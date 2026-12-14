@@ -35,8 +35,11 @@ DELEGATION_GUIDANCE = (
     "Use `remote-runner` or `/dispatch` for remote SSH/GPU checks."
 )
 SKIP_CODEX_RE = re.compile(
+    r"(?P<negated>\b(?:not|never|no|don['’]?t|cannot|can['’]t)\s+"
+    r"(?:(?:try|to|make|do|work|perform|use|a|an|the)\s+)*|"
+    r"(?:不能|不要|别|不许|不准|不可|禁止|不允许|不)\s*(?:(?:做|进行|尝试|去)\s*)*)?"
     r"(?:不用\s*codex|别用\s*codex|不要用\s*codex|跳过\s*codex|不走\s*codex|"
-    r"skip\s+codex|without\s+codex|no\s+codex|direct\s+edit|你直接改|你直接写)",
+    r"\b(?:skip|without|no)\s+codex\b|\bdirect\s+edit\b|你直接改|你直接写)",
     re.IGNORECASE,
 )
 _WRITE_TOOLS = {"write_file", "write_to_file"}
@@ -139,7 +142,7 @@ def evaluate_guard_payload(
         if not target_path or "\0" in target_path:
             raise MalformedToolPayload
         last_user = str(payload.get("lastUserInput") or payload.get("last_user_input") or "")
-        if SKIP_CODEX_RE.search(last_user) or is_child_payload(payload):
+        if any(not match["negated"] for match in SKIP_CODEX_RE.finditer(last_user)) or is_child_payload(payload):
             return {"decision": "allow"}
 
         if is_safe_temp_or_config_path(target_path, environ=env) or not is_code_file(target_path):

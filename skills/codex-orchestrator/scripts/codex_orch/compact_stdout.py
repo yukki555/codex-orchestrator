@@ -42,7 +42,7 @@ def _collection_count(key: str, value, *, facts: bool = False) -> str:
     count = f"{key}={len(value)}"
     if not isinstance(value, list):
         return count
-    if key in ("findings", "challenges"):
+    if key in ("findings", "challenges", "anomalies_and_root_causes"):
         breakdown = _severity_breakdown(value)
         if breakdown:
             return f"{count} ({breakdown})"
@@ -64,6 +64,11 @@ def _collection_count(key: str, value, *, facts: bool = False) -> str:
     return count
 
 
+def is_identifier(value):
+    # A custom or invalid receipt can put prose in a verdict or field name.
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", value)
+
+
 def _format_facts(instance, budget: int, *, parsed_ok: bool = True) -> str:
     if not parsed_ok:
         return utf8_truncate("format: non-json", budget)
@@ -79,10 +84,6 @@ def _format_facts(instance, budget: int, *, parsed_ok: bool = True) -> str:
         else:
             kind = "string"
         return utf8_truncate(f"format: json-{kind}", budget)
-
-    def is_identifier(value):
-        # A custom or invalid receipt can put prose in a verdict or field name.
-        return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", value)
 
     verdict = instance.get("verdict")
     lines = [f"verdict: {verdict}"] if is_identifier(verdict) else []

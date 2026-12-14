@@ -3,7 +3,7 @@ name: codex-orchestrator
 description: Orchestrate local OpenAI Codex CLI, isolated workers, native research and remote-runner, verified patches, and session handoff.
 ---
 
-# Codex Orchestrator (v4.5)
+# Codex Orchestrator (v4.6)
 
 ## Fold-First Routing
 
@@ -14,8 +14,9 @@ description: Orchestrate local OpenAI Codex CLI, isolated workers, native resear
    - Use `remote-runner` (prefer `Model="flash"`) for cross-host sync, Launch-Verify-Return, and remote probing or polling expected to take >= 2 turns.
    - Use `/dispatch` (`scripts/remote_dispatch.sh`) for dynamic GPU sweeps with work-stealing across heterogeneous clusters.
    - Use `codex-worker` to isolate noisy local test or build output or as part of a `/run-workflow` pipeline.
-   - Use `/dag` (`scripts/run_codex_parallel.sh`) for loosely coupled changes across >= 3 code files or > 200 lines. Use native `/swarm` when workers must coordinate mid-flight, then `/review` on the landed baseline. Read-only composition can use `/run-workflow` with the bundled workflows.
+   - Default to one `gpt-6.3-astra` worker per coherent task. Use `/dag` (`scripts/run_codex_parallel.sh`) or parallel read-only tasks only when interfaces and verification are independent and the time saved exceeds coordination and integration costs. Use native `/swarm` when workers must coordinate mid-flight, then `/review` on the landed baseline. Read-only composition can use `/run-workflow` with the bundled workflows.
 
+- Use `high` for routine work, `xhigh` for complex coherent changes, in-depth review, research, critique, or analysis, and `max` for the hardest architecture, concurrency, or numerical audits. `ultra` and `persistent` are opt-in. Do not nest `ultra` inside an external parallel `/dag`.
 - Open [Codex Monitor](sidecar://codex-orchestrator/codex_monitor/) for the built-in read-only panel showing live Codex runs, commands, narration, and replies.
 - For visible frontend or UI design changes, apply [frontend-visual-workflow.md](./references/frontend-visual-workflow.md) (Gemini visual blueprint and browser screenshot acceptance + Codex implementation).
 

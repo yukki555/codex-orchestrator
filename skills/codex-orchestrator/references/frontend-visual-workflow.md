@@ -14,7 +14,8 @@
   custom properties or a small semantic HTML skeleton in `spec.md` when they clarify the design.
   Use a standalone mockup only to choose between materially different layouts.
 - **Codex — Frontend Implementation Engineer.** Own integrated production UI changes across
-  frontend extensions and run local offline build, lint, and test checks from the Spec.
+  frontend extensions and run offline build, lint, and test checks by default. With explicit
+  full access, `gpt-6.3-astra` can also inspect and refine the rendered UI in the same run.
 - Keep main-loop micro-fixes within the active Fold-First guard. Route larger production edits
   through the existing implementation workflow.
 
@@ -46,12 +47,19 @@ For a small change, populate only the affected items.
 
 - Implement one cohesive screen in a single `run_codex.sh implement --structured --spec <spec.md>`
   run. Pass `--image <abs-path>` only when the reference conveys information beyond the written Spec.
+- For a local Web/UI loop, explicitly add `--sandbox danger-full-access` to `implement` or `resume`.
+  Have `gpt-6.3-astra` preview on localhost, inspect desktop and mobile screenshots with `ego-browser`,
+  polish the UI directly, and recheck it. Stop temporary servers and close TaskSpaces with
+  `task.finish()` before exiting.
 - When work is promoted to `/dag` or starts there, freeze shared design tokens, breakpoints,
   component interfaces, and visual acceptance criteria in `contract.md` before Stage 1. Reference
   the contract from each affected task Spec and set per-task `images` only where relevant.
 - Run browser visual acceptance on the assembled screen after integration.
 
 ## Phase 3 — Gemini Multimodal Visual Acceptance & Bounded Repair
+
+After offline implementation, run the host browser checks below. For the opt-in loop, review
+Codex's screenshot evidence and run host browser checks for any missing coverage.
 
 1. Inspect `git diff --stat`, key hunks, and host verification (`verification.json` when present).
    Confirm that the preview serves the edited checkout and loads a known fixture.

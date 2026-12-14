@@ -329,7 +329,7 @@ class CodexTestCase(TempDirTestCase):
             *options, **kwargs,
         )
 
-    def _assert_exec_argv(self, out, *, target=None, schema=None, search=False, image=None):
+    def _assert_exec_argv(self, out, *, target=None, schema=None, search=False, image=None, isolated=True):
         argv = self._read_json(out / "codex-argv.json")
         self.assertEqual(Path(argv[0]), self.stub)
         if search:
@@ -338,8 +338,10 @@ class CodexTestCase(TempDirTestCase):
             self.assertEqual(argv[1], "exec")
         self.assertEqual(argv.count("--search"), int(search))
         configs = [value for flag, value in zip(argv, argv[1:]) if flag == "-c"]
+        self.assertEqual(configs.count('approval_policy="never"'), 1, argv)
         self.assertEqual(configs.count('web_search="disabled"'), int(not search), argv)
-        self.assertEqual(configs.count("features.apps=false"), int(not search), argv)
+        self.assertEqual(argv.count("--ignore-user-config"), int(isolated), argv)
+        self.assertEqual(configs.count("features.apps=false"), int(isolated), argv)
         for flag, expected in (
             ("-s", "read-only"),
             ("-C", target or self.corpus),

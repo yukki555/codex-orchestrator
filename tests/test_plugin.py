@@ -94,7 +94,7 @@ class AntigravityPluginTests(TempDirTestCase):
         self.assertIsInstance(plugin, dict)
         self.assertEqual(plugin["name"], "codex-orchestrator")
         self.assertEqual(plugin["displayName"], "Codex Orchestrator")
-        self.assertEqual(plugin["version"], "4.5.0")
+        self.assertEqual(plugin["version"], "4.6.0")
         self.assertEqual(json.loads(PROFILES.read_text(encoding="utf-8"))["version"], plugin["version"])
         self.assertEqual(plugin["logo"], "assets/logo.svg")
         self.assertTrue((ROOT / plugin["logo"]).is_file())
@@ -173,31 +173,68 @@ class AntigravityPluginTests(TempDirTestCase):
             },
         }
 
-        def check_node(node, location):
-            if isinstance(node, dict):
-                if node.get("type") == "string" and "enum" not in node:
-                    with self.subTest(node=location):
-                        self.assertTrue(node.get("description", "").strip())
-                if node.get("type") == "object":
-                    with self.subTest(node=location):
-                        self.assertIs(node.get("additionalProperties"), False)
-                        self.assertIsInstance(node.get("required"), list)
-                        self.assertIsInstance(node.get("properties"), dict)
-                        self.assertEqual(set(node["required"]), set(node["properties"]))
-                for key, value in node.items():
-                    check_node(value, f"{location}.{key}")
-            elif isinstance(node, list):
-                for index, value in enumerate(node):
-                    check_node(value, f"{location}[{index}]")
+        verification = {"command", "exit_code", "key_output"}
+        nested_required = {
+            "review.findings": {"severity", "category", "location", "issue", "impact", "suggested_fix"},
+            "review.verification": verification,
+            "codex.changes": {"file", "symbol", "what_changed", "why"},
+            "codex.evidence": {"claim", "location", "detail"},
+            "codex.verification": verification,
+            "research.claims": {"statement", "confidence", "source_ids", "quote_or_location"},
+            "research.comparison_matrix": {"dimension", "entries"},
+            "research.comparison_matrix.entries": {"option", "assessment", "source_ids"},
+            "research.counter_evidence": {"point", "condition_or_scope", "source_ids"},
+            "critique.challenges": {"severity", "target_claim", "flaw_type", "counter_argument",
+                                    "evidence_or_location", "suggested_fix"},
+            "critique.decision_matrix": {"option", "pros", "cons", "risk_level"},
+            "analysis.key_metrics": {"metric", "value", "source_location", "notes"},
+            "analysis.consistency_checks": {"dimension", "status", "expected", "observed", "evidence_location"},
+            "analysis.anomalies_and_root_causes": {"finding", "severity", "evidence_location", "explanation"},
+            "analysis.verification": verification,
+        }
+        objects, enums = {}, {}
 
-        for name, required in required_by_schema.items():
+        def check_node(node, location):
+            if node["type"] == "object":
+                self.assertIs(node["additionalProperties"], False, location)
+                self.assertEqual(set(node["required"]), set(node["properties"]), location)
+                objects[location] = set(node["required"])
+                for key, child in node["properties"].items():
+                    check_node(child, f"{location}.{key}")
+            elif node["type"] == "array":
+                check_node(node["items"], location)
+            elif "enum" in node:
+                enums[location] = node["enum"]
+            elif node["type"] == "string":
+                self.assertTrue(node.get("description", "").strip(), location)
+
+        for name in required_by_schema:
             path = REFERENCES / f"{name}-output-schema.json"
             with self.subTest(schema=path.name):
-                schema = json.loads(path.read_text(encoding="utf-8"))
+                schema, error = schema_check.preflight_schema(path)
+                self.assertIsNone(error)
                 self.assertEqual(schema["type"], "object")
                 self.assertTrue(schema.get("description", "").strip())
-                self.assertEqual(set(schema["required"]), required)
-                check_node(schema, "$")
+                check_node(schema, name)
+                if "verification" in schema["properties"]:
+                    command = schema["properties"]["verification"]["items"]["properties"]["command"]
+                    gaps = {"analysis": "next_experiments", "review": "unverified_areas", "codex": "risks_and_decisions"}
+                    self.assertIn(gaps[name], command["description"])
+        self.assertEqual(objects, {**required_by_schema, **nested_required})
+        severity = ["P0", "P1", "P2", "P3"]
+        self.assertEqual(enums, {
+            "review.verdict": ["approved", "needs_revision", "blocked"],
+            "review.findings.severity": severity,
+            "codex.verdict": ["completed", "needs_review", "blocked", "analysis_ready"],
+            "research.verdict": ["analysis_ready", "needs_more_evidence", "blocked"],
+            "research.claims.confidence": ["verified", "inferred", "uncertain"],
+            "critique.verdict": ["sound", "needs_revision", "flawed", "blocked"],
+            "critique.challenges.severity": severity,
+            "critique.decision_matrix.risk_level": ["low", "medium", "high"],
+            "analysis.verdict": ["consistent", "discrepancy_found", "inconclusive", "blocked"],
+            "analysis.consistency_checks.status": ["match", "mismatch", "unverified"],
+            "analysis.anomalies_and_root_causes.severity": severity,
+        })
 
     def test_rules_and_agent_frontmatter(self):
         self.assertTrue(RULES.is_file(), RULES)
@@ -369,7 +406,7 @@ class AntigravityPluginTests(TempDirTestCase):
                 "深度调研 / 红队辩论 / 实验核查",
             ),
             RULES: ("Communication Charter v3.2", "Dynamic Structure Routing", charter.name),
-            ROOT / "README.md": ("v4.5.0", "Communication Charter v3.2", charter.name),
+            ROOT / "README.md": ("v4.6.0", "Communication Charter v3.2", charter.name),
             SKILLS / "codex-orchestrator" / "SKILL.md": ("Communication Charter v3.2", charter.name),
             SKILLS / "impl" / "SKILL.md": ("Communication Charter v3.2", "lightweight route", charter.name),
             SKILLS / "review" / "SKILL.md": ("Communication Charter v3.2", "review", charter.name),
@@ -382,7 +419,11 @@ class AntigravityPluginTests(TempDirTestCase):
         for template in (REFERENCES / "task-spec-template.md", REFERENCES / "research-spec-template.md"):
             content = template.read_text(encoding="utf-8")
             self.assertNotIn("## Execution Budget", content)
-            self.assertNotIn("concise", content.lower())
+            self.assertIn("OUTPUT_CLARITY_FOOTER", content)
+            self.assertIn("bundled schemas", content)
+            self.assertNotIn("Write complete, self-contained sentences", content)
+            self.assertNotIn("Do not read `~/.codex/skills/*`", content)
+        self.assertNotIn("review-output-schema.json", (REFERENCES / "research-spec-template.md").read_text())
         self.assertIn("主表优先使用规范中文概念名", charter.read_text(encoding="utf-8"))
 
         paths = list(required_markers)
@@ -407,7 +448,7 @@ class AntigravityPluginTests(TempDirTestCase):
         }
         commands = "|".join(routes)
         self.assertIn("{" + commands + "}", self._run([str(link), "--help"]))
-        self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.5.0")
+        self.assertEqual(self._run([str(link), "--version"]).strip(), "codex-orch 4.6.0")
         self.assertEqual(self._run([str(link), "run", "--help"]), run_cli(single_runner.main, ["--help"]).stdout)
 
         # Observe the shell dispatch target and forwarded argv for every subcommand.
@@ -494,6 +535,7 @@ class AntigravityPluginTests(TempDirTestCase):
                             context["args"]["timeout"] = timeout
                         asyncio.run(eval(code, context))
                         for prompt in prompts:
+                            self.assertNotIn("## Output Clarity Contract", prompt)
                             command = next(shlex.split(line) for line in prompt.splitlines()
                                            if " --out-dir " in line)
                             self.assertEqual(Path(command[0]), SCRIPTS / "run_codex.sh")
@@ -503,9 +545,11 @@ class AntigravityPluginTests(TempDirTestCase):
                                 self.assertEqual(command[command.index("--timeout") + 1], str(timeout))
                 for symbol, ref in schema_refs.items():
                     reference = json.loads((REFERENCES / f"{ref}-output-schema.json").read_text())
-                    self.assertIn("verdict", context[symbol]["required"])
-                    self.assertEqual(context[symbol]["properties"]["verdict"]["enum"],
-                                     reference["properties"]["verdict"]["enum"])
+                    schema = context[symbol]
+                    self.assertEqual(set(schema["required"]),
+                                     {*reference["required"], "status", "summary_json", "last_message"})
+                    for key, field in reference["properties"].items():
+                        self.assertEqual(schema["properties"][key], field)
                 output, = results
                 if name == "research_parallel":
                     self.assertEqual(output["slices"][0]["result"]["verdict"], "blocked")
@@ -513,6 +557,94 @@ class AntigravityPluginTests(TempDirTestCase):
                 else:
                     self.assertEqual(output["prioritized_challenges"], [])
                     self.assertTrue(all(item["result"]["verdict"] == "blocked" for item in output["critics"]))
+
+    def test_workflows_preserve_evidence_and_prioritize_only_valid_successful_challenges(self):
+        pointers = {"status": "ok", "summary_json": "/out/summary.json", "last_message": "/out/last_message.md"}
+        challenge = {"severity": "P1", "target_claim": "Always fast", "counter_argument": "Slow on disk",
+                     "flaw_type": "scope", "evidence_or_location": "source:7", "suggested_fix": "Qualify it"}
+        critique = {
+            **pointers, "verdict": "needs_revision", "summary": "Review disk costs.",
+            "strengths": ["Reproducible"], "challenges": [challenge], "missing_alternatives": ["Caching"],
+            "unverified_assumptions": ["Memory budget"], "decision_matrix": [
+                {"option": "Cache", "pros": "Faster", "cons": "Storage", "risk_level": "low"}],
+        }
+        research = {
+            **pointers, "verdict": "analysis_ready", "summary": "Disk latency matters.",
+            "claims": [{"statement": "Latency varies", "confidence": "verified",
+                        "source_ids": ["A"], "quote_or_location": "A:7"}],
+            "comparison_matrix": [{"dimension": "latency", "entries": [
+                {"option": "disk", "assessment": "slow", "source_ids": ["A"]}]}],
+            "counter_evidence": [{"point": "Cached", "condition_or_scope": "warm", "source_ids": ["B"]}],
+            "knowledge_gaps": ["Size unknown"], "recommended_next_checks": ["Measure the cache"],
+        }
+
+        def execute(name, options, responses):
+            path = CORE_SKILL / "workflows" / f"{name}.py"
+            code = compile(path.read_bytes(), str(path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+            prompts, output = [], []
+
+            async def agent(*, prompt, **kwargs):
+                prompts.append(prompt)
+                return responses[len(prompts) - 1]
+
+            async def parallel(items, worker):
+                return [await worker(item) for item in items]
+
+            asyncio.run(eval(code, {
+                "__file__": str(path), "agent": agent, "parallel": parallel, "phase": lambda _: None,
+                "log": lambda message: output.append(json.loads(message)),
+                "args": {**options, "out_dir": "/out", "restrictions": {"network": False},
+                         "constraints": ["Inspect only."]},
+            }))
+            for prompt in prompts:
+                self.assertIn("## Parent Restrictions\nnetwork: False\nInspect only.\n\n", prompt)
+                self.assertNotIn("## Output Clarity Contract", prompt)
+            return output[0], prompts
+
+        options = {"corpus_dir": "/corpus", "slices": [{"name": "disk", "question": "What is fast?"}],
+                   "run_critique": True}
+        output, prompts = execute("research_parallel", options, [research, critique])
+        stage_one = {"slices": [{"name": "disk", "result": research}]}
+        self.assertEqual(output, {**stage_one, "critique": critique})
+        findings = prompts[1].split("## Stage 1 research findings\n", 1)[1].splitlines()[0]
+        self.assertEqual(json.loads(findings), stage_one)
+        self.assertIn("What is fast?", prompts[1])
+        self.assertIn("/corpus", prompts[1])
+        malformed = {**critique, "challenges": [{**challenge, "target_claim": "  "}]}
+        output, _ = execute("research_parallel", options, [research, malformed])
+        self.assertEqual(output["critique"]["status"], "error")
+        self.assertEqual(output["critique"]["summary_json"], pointers["summary_json"])
+
+        options["slices"].extend([{"name": "malformed", "question": "Unsupported?"},
+                                  {"name": "failed", "question": "Skipped?"}])
+        output, prompts = execute("research_parallel", options, [
+            research, {**research, "claims": [1], "summary": "bad claim"},
+            {**research, "status": "error", "summary": "failed worker"}, critique,
+        ])
+        self.assertEqual([item["result"]["status"] for item in output["slices"]], ["ok", "error", "error"])
+        self.assertEqual(output["slices"][2]["result"]["summary"], "failed worker")
+        findings = prompts[-1].split("## Stage 1 research findings\n", 1)[1].splitlines()[0]
+        self.assertEqual(json.loads(findings), stage_one)
+        self.assertIn("Stage 2 synthesis critique", prompts[-1])
+        for excluded in ("Unsupported?", "Skipped?", "bad claim", "failed worker"):
+            self.assertNotIn(excluded, prompts[-1])
+
+        perspectives = ["valid", "error", "empty", "invalid", "missing", "alternate", "complete"]
+        alternate = {"severity": "P0", "claim_or_assumption": "Fast", "objection": "No measurements"}
+        complete = {**alternate, "flaw_type": "scope", "evidence_or_location": "source:9",
+                    "suggested_fix": "Measure it"}
+        output, _ = execute("debate_multi_critic", {
+            "proposal_path": "/proposal", "target_dir": "/corpus", "perspectives": perspectives,
+        }, [critique, {**critique, "status": "error"}, malformed, {**critique, "challenges": ["P1"]},
+            {**critique, "challenges": [{"severity": "P1"}]}, {**critique, "challenges": [alternate]},
+            {**critique, "challenges": [complete]}])
+        self.assertEqual(output["critics"][0]["result"], critique)
+        self.assertEqual(output["critics"][2]["result"]["last_message"], pointers["last_message"])
+        self.assertEqual(output["prioritized_challenges"], [
+            {**challenge, "severity": "P0", "target_claim": "Fast", "counter_argument": "No measurements",
+             "evidence_or_location": "source:9", "suggested_fix": "Measure it", "perspective": "complete"},
+            {**challenge, "perspective": "valid"},
+        ])
 
     def test_research_workflow_carries_parent_restrictions_into_every_brief(self):
         path = CORE_SKILL / "workflows" / "research_parallel.py"
@@ -553,7 +685,7 @@ class AntigravityPluginTests(TempDirTestCase):
                 for prompt in prompts:
                     if expected:
                         self.assertIn(f"## Parent Restrictions\n{expected}\n\n", prompt)
-                        self.assertLess(prompt.index(expected), prompt.index("## Output Clarity Contract"))
+                        self.assertLess(prompt.index(expected), prompt.index("Use the installed codex-orchestrator"))
                     else:
                         self.assertNotIn("## Parent Restrictions", prompt)
 
@@ -694,8 +826,16 @@ class AntigravityPluginTests(TempDirTestCase):
                 stream.truncate(2 * 1024 * 1024 + 1)
             with mock.patch("codex_orch.read_guard.open", create=True) as open_guard:
                 self.assertEqual(decision(huge)["decision"], "deny")
-                unverifiable = decision(huge, StartLine=1, EndLine=20)
                 open_guard.assert_not_called()
+            self.assertEqual(decision(huge, StartLine=1, EndLine=20)["decision"], "deny")
+            huge.write_bytes((b"x" * 99 + b"\n") * 55_000)
+            self.assertEqual(decision(huge, StartLine=1, EndLine=50)["decision"], "allow")
+            self.assertEqual(decision(huge, StartLine=50_001, EndLine=50_050)["decision"], "allow")
+            self.assertEqual(decision(huge, StartLine=1, EndLine=328)["decision"], "deny")
+            self.assertEqual(decision(huge, StartLine=1_000_000, EndLine=1_000_050)["decision"], "deny")
+            self.assertEqual(decision(huge, ByteOffset=10**20)["decision"], "deny")
+            self.assertEqual(decision(huge)["decision"], "deny")
+            unverifiable = decision(huge, StartLine=10**20, EndLine=10**20)
             self.assertEqual(unverifiable["decision"], "deny")
             self.assertIn("无法确认所选片段不超过 32,768 字节。请直接用定向 rg 或 ag-peek", unverifiable["reason"])
             self.assertIn(read_guard.RESEARCH_ROUTING, unverifiable["reason"])
@@ -732,6 +872,46 @@ class AntigravityPluginTests(TempDirTestCase):
                 for spelling in (target, alias):
                     self.assertEqual(decision(spelling, {"CODEX_GUARD_STRICT_PAYLOAD": "1"})["decision"], "allow")
                 open_guard.assert_not_called()
+
+    def test_read_guard_exempts_only_run_artifacts_in_custom_output_directories(self):
+        def decision(path):
+            return evaluate_read_guard({"tool_name": "read_file", "tool_input": {"path": str(path)}},
+                                       environ={})["decision"]
+
+        run = self.temp / "custom-output"
+        attempt = run / "attempts" / "attempt-001"
+        attempt.mkdir(parents=True)
+        message = run / "last_message.md"
+        message.write_bytes(b"x" * 50_000)
+        self.assertEqual(decision(message), "deny")
+        marker = run / "summary.json"
+        marker.write_text("{}")
+        self.assertFalse(read_guard._is_exempt_path(marker, {}))
+        self.assertEqual(decision(message), "deny")
+        for unrelated in ({"dataset": {"invocation_id": "unrelated"}}, {"mode": "implement", "status": "ok"},
+                          {"mode": "implement", "status": "ok", "out_dir": "/elsewhere"}):
+            marker.write_text(json.dumps({**unrelated, "data": "x" * 50000}))
+            self.assertEqual(decision(marker), "deny")
+            self.assertEqual(decision(message), "deny")
+        marker.write_text(json.dumps({"mode": "implement", "codex_exit_code": 0, "out_dir": str(run)}))
+        self.assertEqual(decision(message), "allow")
+        marker.write_text(json.dumps({"data": "x" * 50000, "invocation_id": "too-late"}))
+        self.assertEqual(decision(message), "deny")
+        marker.write_text(json.dumps({"invocation_id": "fixture", "data": "x" * 50000}))
+        self.assertEqual(decision(marker), "allow")
+        self.assertEqual(decision(message), "allow")
+        for name in ("last_message.md", "changes.patch", "verification.json", "stderr.log", "other.log"):
+            with self.subTest(name=name):
+                path = attempt / name
+                path.write_bytes(message.read_bytes())
+                self.assertEqual(decision(path), "deny" if name == "other.log" else "allow")
+        parallel = marker.rename(run / "parallel-summary.json")
+        self.assertEqual(decision(message), "deny")
+        for key in ("merge_check", "merge_checks"):
+            parallel.write_text(json.dumps({key: [], "tasks": ["x" * 50000]}))
+            self.assertEqual(decision(message), "allow")
+        (run / "stderr.log").symlink_to(attempt / "other.log")
+        self.assertEqual(decision(run / "stderr.log"), "deny")
 
     def test_delegate_guard_child_aliases_and_temp_override(self):
         def decision(payload, env=None, host="antigravity"):
@@ -849,7 +1029,7 @@ class AntigravityPluginTests(TempDirTestCase):
 
     def test_read_guard_distinguishes_offset_slice_overflow_from_scan_budget(self):
         path = self.temp / "offset.txt"
-        path.write_bytes(b"x" * (2 * 1024 * 1024 + 1) + b"\nshort\n")
+        path.write_bytes(b"x" * (8 * 1024 * 1024 + 1) + b"\nshort\n")
         for line, guidance in (
             (1, "所选片段超过 32,768 字节。请缩小行范围至 32,768 字节以内，或"),
             (2, "无法确认所选片段不超过 32,768 字节。请直接"),

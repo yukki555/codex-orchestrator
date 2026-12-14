@@ -1,5 +1,6 @@
 """Transcript telemetry, cursor recovery, and handoff configuration tests."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -147,6 +148,45 @@ class TelemetryTests(HandoffFixture):
                 self.write_transcript(*rows)
                 self.assert_telemetry(self.read_telemetry(), **expected)
 
+    def test_disjoint_byte_pages_and_coalesced_intervals_across_cursor_replay(self):
+        path = "/project/log"
+        pages = [tool_call("view_file", Path=path, ByteOffset=i * 50000, StartLine=1, EndLine=5)
+                 for i in range(6)]
+        cursor = {}
+        self.write_transcript(planner(100, calls=pages), planner(200))
+        self.assert_telemetry(self.read_telemetry(cursor=cursor), read_file_count=6,
+                              read_file_distinct_count=1, read_file_duplicate_count=0)
+        with self.transcript.open("a") as stream:
+            calls = [tool_call("read_file", Path=path, byte_offset=50000, offset=start, limit=5)
+                     for start in (11, 6, 5)]
+            stream.write(json.dumps(planner(300, calls=calls)) + "\n" + json.dumps(planner(400)) + "\n")
+        result = self.read_telemetry(cursor=cursor)
+        self.assertEqual(result.read_file_duplicate_count, 1)
+        self.assertEqual(result, self.read_telemetry())
+        ranges = cursor["progress"]["seen_read_paths"][path]
+        self.assertEqual(len(ranges), 6)
+        self.assertEqual(ranges[1], [50000, 1, 15])
+
+    def test_duplicate_reads_require_overlap_or_an_unbounded_read_across_cursor_replay(self):
+        path = "/project/log"
+        slices = [tool_call("read_file", Path=path, StartLine=start, EndLine=start + 9)
+                  for start in range(1, 51, 10)]
+        cursor = {}
+        self.write_transcript(planner(100, calls=slices[:4]), planner(200, calls=slices[4:]))
+        for _ in range(2):
+            self.assert_telemetry(self.read_telemetry(cursor=cursor), read_file_count=5,
+                                  read_file_distinct_count=1, read_file_duplicate_count=0)
+        for duplicates, args in enumerate((
+            {"offset": 10, "limit": 2}, {"StartLine": 51}, {"start_line": 51, "end_line": 60},
+        ), start=1):
+            with self.transcript.open("a") as stream:
+                stream.write(json.dumps(planner(300, calls=[tool_call("view_file", path=path, **args)])) + "\n")
+            result = self.read_telemetry(cursor=cursor)
+            self.assertEqual(result.read_file_duplicate_count, duplicates)
+            self.assertEqual(result, self.read_telemetry())
+        cursor["progress"]["seen_read_paths"][path] = [[1, "bad"]]
+        self.assertEqual(self.read_telemetry(cursor=cursor), self.read_telemetry())
+
     def test_plugin_data_and_state_directory_resolution(self):
         home_data = self.root / ".gemini" / "antigravity"
         home_data.mkdir(parents=True)
@@ -277,6 +317,30 @@ class TelemetryTests(HandoffFixture):
         self.write_transcript(planner(600))
         self.assertEqual(self.read_telemetry(cursor=cursor).active_tokens, 600)
 
+    def test_cursor_hashes_prefix_once_and_skips_unchanged_writes(self):
+        def read():
+            return telemetry.read_conversation_telemetry(self.transcript, self.cid, environ=self.environ)
+
+        self.write_transcript(planner(100, calls=[tool_call("read_file", Path="/project/a", EndLine=10)]),
+                              tool_result("OK", output="x" * 100_000), planner(200, index=3))
+        read()
+        path = self.state_path().with_suffix(".json.cursor")
+        old_offset = self.read_json(path)["offset"]
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps(planner(300, index=4)) + "\n")
+        digest = mock.Mock(wraps=hashlib.sha256())
+        with mock.patch.object(telemetry.hashlib, "sha256", return_value=digest) as sha256:
+            result = read()
+        sha256.assert_called_once_with()
+        saved = self.read_json(path)
+        self.assertGreater(saved["offset"], old_offset)
+        prefix = self.transcript.read_bytes()[:saved["offset"]]
+        self.assertEqual(b"".join(call.args[0] for call in digest.update.call_args_list), prefix)
+        self.assertEqual(saved["content_sha256"], hashlib.sha256(prefix).hexdigest())
+        with mock.patch.object(telemetry, "_save_private_json") as save:
+            self.assertEqual(read(), result)
+            save.assert_not_called()
+
     def test_cursor_rebuilds_after_same_length_interior_edit(self):
         self.write_transcript(
             planner(100),
@@ -321,6 +385,19 @@ class TelemetryTests(HandoffFixture):
             self.transcript, self.cid, environ=self.environ,
         ), result)
         self.assertEqual(self.state(), {"is_root": True})
+
+    def test_unterminated_planner_does_not_commit_replayed_intervals(self):
+        cursor = {}
+        self.write_transcript(planner(100, calls=[tool_call("read_file", Path="/project/a", EndLine=10)]),
+                              planner(200, calls=[tool_call("read_file", Path="/project/a", offset=11, limit=10)]))
+        self.read_telemetry(cursor=cursor)
+        boundary = cursor["offset"]
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps(planner(300)))
+        for _ in range(2):
+            self.assert_telemetry(self.read_telemetry(cursor=cursor), read_file_duplicate_count=0, read_file_count=2)
+            self.assertEqual(cursor["offset"], boundary)
+            self.assertEqual(cursor["progress"]["seen_read_paths"], {"/project/a": [[0, 1, 10]]})
 
     def test_context_limits_and_threshold_boundaries(self):
         for model, limit, soft, hard, emergency in (
@@ -569,11 +646,14 @@ class TelemetryTests(HandoffFixture):
         self.assertEqual(noise, {
             "enabled": True, "remote_cmd_threshold": 4, "remote_streak_threshold": 3,
             "read_file_threshold": 8, "read_file_rearm_delta": 8,
-            "read_file_min_tokens": 45000, "read_file_min_ratio": 0.12, "read_spike_tokens": 25000,
+            "read_file_min_tokens": 45000, "read_file_min_ratio": 0.12,
         })
         config_file.write_text(json.dumps(profiles), encoding="utf-8")
         legacy = load_profiles(config_file)
         self.assertEqual(resolve_context_handoff_config(legacy, environ={})["noise_nudge"], noise)
+        context["noise_nudge"] = {"read_spike_tokens": 25000}
+        config_file.write_text(json.dumps(profiles), encoding="utf-8")
+        self.assertEqual(load_profiles(config_file)["context_handoff"]["noise_nudge"], context["noise_nudge"])
         invalid_values = {
             "enabled": 1, "remote_cmd_threshold": 0, "remote_streak_threshold": True,
             "read_file_threshold": -1, "read_file_min_tokens": "45000",
@@ -638,6 +718,23 @@ class TelemetryTests(HandoffFixture):
         })
         assessment = telemetry.evaluate_context_band(transcript, config)
         self.assert_telemetry(assessment, soft_threshold=204800, hard_threshold=307200)
+
+    def test_cli_secret_flags_are_redacted_and_ca_bundle_paths_are_preserved(self):
+        for flag in ("--password", "--passwd", "--token", "--api-key", "--apikey", "--secret", "--auth", "--bearer"):
+            for separator, value in ((" ", "value"), ("=", "'value with spaces'"), (" = ", r"value\ with\ spaces")):
+                with self.subTest(flag=flag, separator=separator):
+                    command = f"tool {flag}{separator}{value} --verbose"
+                    self.assertEqual(redact_secrets(command), f"tool {flag}{separator}[REDACTED] --verbose")
+        self.assertEqual(redact_secrets("tool --password-file path"), "tool --password-file path")
+        for command in ("tool --bearer example123@private", "tool --auth Bearer private123",
+                        'tool --auth "Basic" private', "tool --password Basic --token private"):
+            with self.subTest(command=command):
+                self.assertNotIn("private", redact_secrets(command))
+        certs = {key: "/certs/root.pem" for key in (
+            "AWS_CA_BUNDLE", "GIT_SSL_CAINFO", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            "NODE_EXTRA_CA_CERTS", "PIP_CERT", "npm_config_cafile",
+        )}
+        self.assertEqual(build_child_env({**certs, "AWS_SECRET_ACCESS_KEY": "private"}), certs)
 
     def test_redaction_and_child_environment(self):
         for secret in (f"x-antigravity-csrf-token: {MOCK_CSRF}", f'ANTIGRAVITY_CSRF_TOKEN="{MOCK_CSRF}"'):

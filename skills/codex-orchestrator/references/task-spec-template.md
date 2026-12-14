@@ -1,4 +1,4 @@
-# Task Spec Template (GPT-6.2 Tuned, v4.0)
+# Task Spec Template (GPT-6.3 Tuned, v4.0)
 
 Copy this structure to `/tmp/codex-orchestrator/<task-id>/spec.md` (and keep per-worker Specs focused at ~3–4 KB by placing shared cross-module interfaces in `/tmp/codex-orchestrator/<task-id>/contract.md`) before dispatching to `codex-worker`, `run_codex.sh`, or `run_codex_parallel.sh`.
 
@@ -7,14 +7,13 @@ Copy this structure to `/tmp/codex-orchestrator/<task-id>/spec.md` (and keep per
 <!-- Clear, testable objective of what this single worker needs to implement, diagnose, or review. -->
 
 ## Instruction Precedence
-Honor applicable repository and project instructions (`AGENTS.md`) unless the user or this Task Spec explicitly overrides them. Do not read `~/.codex/skills/*`.
+Honor applicable repository and project instructions (`AGENTS.md`) unless the user or this Task Spec explicitly overrides them. Avoid unrelated skill discovery under `~/.codex/skills/*` or `~/.agents/skills/*` unless explicitly required by the task or applicable repository instructions.
 
 ## Shared Interface Contract (If Part of a Parallel DAG)
 <!-- Reference `/tmp/codex-orchestrator/<task-id>/contract.md` or inline the exact cross-module signatures, dict keys, CLI flags, and checkpoint schemas this worker MUST satisfy. -->
 
 ## Environment & Tooling Facts
-- Execute ONLY local edits, local static checks, and available local unit tests. Do NOT run remote SSH commands or probe remote servers (handled externally by `codex-worker` / Manager).
-- Do NOT read `~/.codex/skills/*` or scan host directories (`rg --files /...`) for missing runtimes when environment availability is stated below.
+- Default to local edits, static checks, and available unit tests. Do NOT run remote SSH commands or probe remote servers (handled externally by `codex-worker` / Manager).
 - Local runtime facts: <!-- e.g., "macOS host has no PyTorch/zarr; use python3 -m py_compile / ast.parse / bash -n locally." -->
 
 ## Context & Relevant Files
@@ -30,21 +29,19 @@ Honor applicable repository and project instructions (`AGENTS.md`) unless the us
 - Only add or modify tests explicitly requested below or needed to verify the targeted change/bug fix.
 <!-- Add task-specific invariants, backward-compatibility rules, or files not to touch. -->
 
-## Autonomy & Hard Stop Criteria
-- Carry authorized work through editing and local verification; do not stop at a proposed plan when you can proceed.
-- Make reasonable, reversible assumptions for routine implementation details and record them in your output.
-- Stop early and report `blocked` only when missing information materially alters correctness/scope or you hit an unresolvable blocker.
+## Assumptions & Blockers
+- Carry authorized work through local verification. Record reversible assumptions and report blockers that materially affect scope or correctness.
 
-<!-- Execution Budget (--max-cmds) and Output Clarity Contract are auto-appended by run_codex.sh unless disabled via --max-cmds 0 / --no-clarity-footer; do not duplicate them here. -->
+<!-- run_codex.sh always adds sandbox rules to exec prompts. It skips execution guidance with explicit --max-cmds 0 and automatically omits OUTPUT_CLARITY_FOOTER for bundled schemas to avoid duplication. -->
 
 ## Done When (Review & Verification Criteria)
 <!-- Explicit acceptance checklist and exact local verification commands Codex should run and verify. -->
+- List offline Codex checks separately from host-side network and browser checks. Only explicit `--sandbox danger-full-access` enables Codex to verify a local UI with localhost and `ego-browser`.
 - [ ] <Acceptance criterion 1>
 - [ ] Local verification command(s) pass: `<exact local command>`
 
 ## Output Contract
-- Write complete, self-contained sentences without internal shorthand, step or slot codes, or invented compound labels. Preserve exact evidence anchors and disclose skipped checks, unverified assumptions, and blockers.
 - For `review --structured`, use `review-output-schema.json` and report findings and unverified areas explicitly.
 <!-- For the general implementation receipt, populate every JSON schema field accurately (`verdict`, `summary`, `root_cause_or_design`, `changes`, `evidence` with `file:line`, `verification` with real exit codes, `risks_and_decisions`). -->
-<!-- Without `--structured`: explain causal chain, exact `file:line` evidence, executed commands, and risks in complete technical detail without omitting context. -->
+<!-- Without `--structured`: explain causal chain, exact `file:line` evidence, executed commands, and remaining risks. -->
 ```

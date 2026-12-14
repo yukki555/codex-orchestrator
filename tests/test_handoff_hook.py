@@ -253,21 +253,21 @@ class HookTests(HandoffFixture):
                 self.assertEqual(self.state()["fired_nudges"], [])
                 self.assert_nudge(self.hook_with_transcript(checkpoint(2), self.noise_plan(tokens, reads=8)), "read_noise", "8 次")
 
-    def test_post_research_read_noise_fires_at_four_reads_regardless_of_token_floor(self):
+    def test_post_research_read_noise_requires_six_reads_and_meaningful_pressure(self):
         research_call = tool_call("invoke_subagent", TypeName=json.dumps("Research"))
         research = planner(24_000, calls=[research_call])
         reads = [tool_call("read_file", Path=f"/workspace/item-{i % 8}", StartLine=1, EndLine=10)
                  for i in range(16)]
-        for count in (1, 2, 3):
-            with self.subTest(reads_since_last_research=count):
+        for tokens, count in ((80_000, 3), (1_234, 4), (80_000, 5), (1_234, 6), (1_234, 9)):
+            with self.subTest(tokens=tokens, reads_since_last_research=count):
                 self.assertEqual(self.hook_with_transcript(
-                    research, planner(80_000, index=2, calls=reads[:count]),
+                    research, planner(tokens, index=2, calls=reads[:count]),
                 ), {})
 
-        four_reads = planner(25_000, index=2, calls=reads[:4])
-        self.write_transcript(research, four_reads)
+        six_reads = planner(31_000, index=2, calls=reads[:6])
+        self.write_transcript(research, six_reads)
         read_count = self.read_telemetry().reads_since_last_research
-        self.assertEqual(read_count, 4)
+        self.assertEqual(read_count, 6)
         with mock.patch.dict(self.environ, {"CODEX_NOISE_NUDGE": "off"}):
             self.assertEqual(self.hook(), {})
         self.assertEqual(self.hook(lastUserInput="skip noise nudge"), {})
@@ -275,25 +275,28 @@ class HookTests(HandoffFixture):
 
         result = self.hook()
         self.assert_nudge(result, "post_research_read_noise", f"返回后主会话又直接读取了 {read_count} 次文件",
-                          "25,000 tokens", "1-2 个关键 path:line", "rg", "ag-peek")
+                          "31,000 tokens", "1-2 个关键 path:line", "rg", "ag-peek")
         message = self.message(result)["systemMessage"]
         self.assertNotIn("invoke_subagent", message)
         self.assertNotIn(RESEARCH_ROUTING, message)
         self.assertEqual(self.state()["fired_nudges"], ["post_research_read_noise"])
         self.assertEqual(self.hook(), {})
 
-        more_reads = planner(80_000, index=3, calls=reads[4:])
-        self.assertEqual(self.hook_with_transcript(research, four_reads, more_reads), {})
+        more_reads = planner(80_000, index=3, calls=reads[6:])
+        self.assertEqual(self.hook_with_transcript(research, six_reads, more_reads), {})
         self.assertEqual(self.state()["fired_nudges"], ["post_research_read_noise"])
 
-        after_checkpoint = (research, four_reads, more_reads, checkpoint(4))
+        after_checkpoint = (research, six_reads, more_reads, checkpoint(4))
         self.assertEqual(self.hook_with_transcript(*after_checkpoint, planner(25_000, index=5, calls=reads[:4])), {})
         self.assertEqual(self.state()["fired_nudges"], [])
         self.assert_nudge(self.hook_with_transcript(
             *after_checkpoint, planner(24_000, index=5, calls=[research_call]),
-            planner(25_000, index=6, calls=reads[:4]),
-        ), "post_research_read_noise", "返回后主会话又直接读取了 4 次文件")
+            planner(1_234, index=6, calls=reads[:10]),
+        ), "post_research_read_noise", "返回后主会话又直接读取了 10 次文件")
         self.assertEqual(self.state()["fired_nudges"], ["post_research_read_noise"])
+        self.save_state()
+        self.assert_nudge(self.hook_with_transcript(research, self.noise_plan(1234, reads=6)),
+                          "post_research_read_noise", "6 次文件")
 
     def test_vertical_then_remote_then_read_each_inject_once(self):
         self.assert_band(self.hook_with_transcript(self.noise_plan(120000, remote=4, reads=12)), "soft")
@@ -696,6 +699,11 @@ class HookTests(HandoffFixture):
         self.write_transcript(planner(170000))
         self.save_state(is_root=True, pending_handoff={"attempt_tag": "attempt:123456789abc"})
         self.assert_suppressed("stop_nudged_epoch", event="Stop")
+        self.assert_suppressed("fired_bands")
+        self.save_state(is_root=True)
+        for command in (" /handoff continue", "/compact"):
+            self.assert_suppressed("stop_nudged_epoch", event="Stop", lastUserInput=command)
+        self.assertEqual(self.hook("Stop")["decision"], "continue")
         self.save_state()
         with mock.patch("codex_orch.context_hook.build_opener") as opener:
             self.assertEqual(self.hook("Stop"), {})

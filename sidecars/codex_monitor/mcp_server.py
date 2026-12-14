@@ -17,7 +17,7 @@ else:
     from backend import MonitorBackend, resolve_registry_dir
 
 
-VERSION = "4.5.0"
+VERSION = "4.6.0"
 APP_URI = "ui://codex-monitor/app.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 _APP_META = {"ui": {"prefersBorder": False}}

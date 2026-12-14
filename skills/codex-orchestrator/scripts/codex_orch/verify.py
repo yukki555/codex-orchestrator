@@ -41,9 +41,16 @@ _TAIL_CHARS = 8000
 
 _ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _COLLECTION_ERROR = re.compile(
-    r"\b(?:ModuleNotFoundError|ImportError|SyntaxError|ERROR collecting|unittest\.loader\._FailedTest)\b"
-    r"|Failed to import test module:", re.IGNORECASE
+    r"^[\s_=]*(?:ERROR collecting\b|Failed to import test module:|"
+    r"(?:E\s+)?(?:ModuleNotFoundError|ImportError|SyntaxError):)"
+    r"|\bunittest\.loader\._FailedTest\b", re.IGNORECASE
 )
+_ZERO_TESTS = re.compile(
+    r"\b(?:0 selected|no tests ran|collected 0 items?|Ran 0 tests?|0 tests? (?:collected|ran))\b", re.IGNORECASE
+)
+_DESELECTED = re.compile(r"\b(\d+) deselected\b")
+_MAX_FAILED_TESTS = 200
+_FAILED_TEST = re.compile(r"(?m)^[ \t]*(?:FAILED[ \t]+(?!\()(\S[^\r\n]*?)|FAIL:[ \t]+(\S+))(?: - | \(|\r?$)")
 _UNITTEST_COLLECTED = re.compile(r"(?m)^\s*Ran (\d+) tests?\b")
 _UNITTEST_SUMMARY = re.compile(r"(?m)^\s*(OK|FAILED)(?: \(([^()\n]*)\))?\s*$")
 _PYTEST_COLLECTED = re.compile(r"\bcollected (\d+) items?\b")
@@ -524,6 +531,21 @@ def _detached_worktree(
                 _git(repo, "worktree", "prune")
 
 
+def translate_worktree_dir(path: Path, root: Path, worktree: Path) -> Path:
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return path
+    mapped = worktree / relative
+    try:
+        mapped.resolve().relative_to(worktree.resolve())
+    except ValueError as exc:
+        raise ValueError(f"directory resolves outside the worktree: {mapped}") from exc
+    # A directory in the original checkout may contain only untracked files.
+    mapped.mkdir(parents=True, exist_ok=True)
+    return mapped
+
+
 def _verify_cwd(worktree: Path, cwd_rel: str) -> Path:
     relative = Path(cwd_rel)
     cwd = (worktree / relative).resolve()
@@ -552,6 +574,7 @@ def verification_trust_metadata(isolate_home: bool) -> dict:
 def _run_verify_command(
     argv: list[str], worktree: Path, cwd: Path, timeout_s: int, *, isolate_home: bool = False,
     should_cancel: Callable[[], bool] | None = None,
+    outcome: dict | None = None, allow_skips: bool = False,
 ) -> tuple[int, bool, bool, str, str]:
     source = build_child_env()
     source.pop(PROCESS_REGISTRY_ENV, None)
@@ -607,6 +630,8 @@ def _run_verify_command(
             proc.wait()
         if exit_code < 0:
             exit_code = 128 - exit_code
+        if outcome is not None:
+            outcome.update(analyze_test_outcome(exit_code, stdout, stderr, allow_skips=allow_skips))
         return exit_code, timed_out, cancelled, _read_tail(stdout), _read_tail(stderr)
 
 
@@ -626,6 +651,7 @@ def run_host_verification(
     protected_violations: Sequence[str] = (),
     allowed_violations: Sequence[str] = (),
     test_snapshot_tree: str | None = None,
+    allow_skips: bool = False,
     isolate_home: bool = False,
     should_cancel: Callable[[], bool] | None = None,
 ) -> dict:
@@ -669,6 +695,8 @@ def run_host_verification(
             cwd = _verify_cwd(worktree, cwd_rel)
             exit_code, timed_out, cancelled, stdout, stderr = _run_verify_command(
                 result["argv"], worktree, cwd, timeout_s, isolate_home=isolate_home, should_cancel=should_cancel,
+                outcome=result.setdefault("outcome", {}) if test_snapshot_tree is not None else None,
+                allow_skips=allow_skips,
             )
             result.update(exit_code=exit_code, timed_out=timed_out, stdout_tail=stdout, stderr_tail=stderr)
             if cancelled:
@@ -726,48 +754,84 @@ def run_non_git_verification(
     return result
 
 
-def analyze_test_outcome(exit_code: int, stdout: str, stderr: str, *, allow_skips: bool = False) -> dict:
-    output = _ANSI_CSI.sub("", f"{stdout}\n{stderr}")
-    collection_error = bool(_COLLECTION_ERROR.search(output))
-    collected = None
-    skipped = 0
-    failed = 0
-    errors = 0
-    summary_failed = False
-    ran = _UNITTEST_COLLECTED.findall(output)
-    collected_items = _PYTEST_COLLECTED.findall(output)
-    if ran:
-        collected = int(ran[-1])
-    elif collected_items:
-        collected = int(collected_items[-1])
-    for status, summary in _UNITTEST_SUMMARY.findall(output):
-        counts = {key: int(count) for key, count in re.findall(r"\b([a-z_]+(?: [a-z_]+)*)=(\d+)\b", summary)}
-        summary_failed |= status == "FAILED"
-        skipped += counts.get("skipped", 0)
-        failed += counts.get("failures", 0) + counts.get("unexpected successes", 0)
-        errors += counts.get("errors", 0)
-        if not collected:
-            collection_error |= bool(counts.get("errors", 0))
+def _test_chunks(source):
+    if isinstance(source, str):
+        # Retain the string API without copying the entire log into a buffer.
+        for match in re.finditer(r"[^\n]{1,65536}\n?|\n", source):
+            yield match[0]
+        return
+    source.seek(0)
+    while chunk := source.readline(65536):
+        yield chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else chunk
 
-    for line in output.splitlines():
+
+def _test_lines(*sources):
+    for source in sources:
+        continuation = ""
+        for chunk in _test_chunks(source):
+            raw_line = continuation + _ANSI_CSI.sub("", chunk)
+            lines = raw_line.rstrip("\r\n").split("\r")
+            yield from lines
+            # Keep split markers visible without inventing a new line start.
+            continuation = "" if chunk.endswith(("\r", "\n")) else "." + lines[-1][-64:]
+
+
+def analyze_test_outcome(exit_code: int, stdout, stderr, *, allow_skips: bool = False) -> dict:
+    failed_tests = {}
+    overflow = 0
+    collected = None
+    skipped = failed = errors = 0
+    collection_error = summary_failed = passed = deselected = False
+    for line in _test_lines(stdout, stderr):
+        if _COLLECTION_ERROR.search(line) or _ZERO_TESTS.search(line):
+            collection_error = True
+        if match := _FAILED_TEST.match(line):
+            name = redact_secrets(match[1] or match[2])[:512]
+            if len(failed_tests) < _MAX_FAILED_TESTS:
+                failed_tests[name] = None
+            elif name not in failed_tests:
+                overflow += 1
+
+        if match := _UNITTEST_COLLECTED.match(line) or _PYTEST_COLLECTED.search(line):
+            collected = int(match[1])
+            excluded = _DESELECTED.search(line)
+            collection_error |= collected == 0 or (excluded is not None and int(excluded[1]) == collected)
+        if match := _UNITTEST_SUMMARY.match(line):
+            counts = {key: int(count) for key, count in re.findall(
+                r"\b([a-z_]+(?: [a-z_]+)*)=(\d+)\b", match[2] or "")}
+            summary_failed |= match[1] == "FAILED"
+            passed |= match[1] == "OK"
+            skipped += counts.get("skipped", 0)
+            failed += counts.get("failures", 0) + counts.get("unexpected successes", 0)
+            errors += counts.get("errors", 0)
+            if not collected and counts.get("errors"):
+                collection_error = True
+            continue
+
         line = line.strip(" =")
         if not _PYTEST_SUMMARY.match(line):
             continue
         counts = {kind: int(count) for count, kind in _PYTEST_COUNTS.findall(line)}
+        passed |= counts.get("passed", 0) > 0
+        deselected |= counts.get("deselected", 0) > 0
+        selected = sum(counts.values()) - counts.get("deselected", 0)
+        if not selected and counts.get("deselected") and re.search(r"\b[1-9]\d* selected\b", line):
+            continue
+        collection_error |= selected == 0
         if collected is None:
-            collected = sum(counts.values())
+            collected = selected
         skipped = max(skipped, counts.get("skipped", 0))
         failed = max(failed, counts.get("failed", 0))
         pytest_errors = counts.get("error", 0) + counts.get("errors", 0)
         errors = max(errors, pytest_errors)
         collection_error |= bool(pytest_errors)
-    collection_error |= "0" in ran or "0" in collected_items or collected == 0
 
-    reported_failure = failed > 0 or errors > 0 or summary_failed
+    reported_failure = failed > 0 or errors > 0 or summary_failed or bool(failed_tests)
     red_valid = exit_code != 0 and not collection_error and bool(collected) and reported_failure
     green_valid = (
         exit_code == 0 and not collection_error and bool(collected) and not reported_failure
         and (allow_skips or skipped == 0)
+        and (passed or (allow_skips and skipped > 0 and not deselected))
     )
     if exit_code == 0 and reported_failure:
         reason = "test command exited 0 despite reporting failures or errors"
@@ -783,11 +847,14 @@ def analyze_test_outcome(exit_code: int, stdout: str, stderr: str, *, allow_skip
         reason = "test command reported unexpected skips"
     elif exit_code == 0 and collected is None:
         reason = "test command did not report a test count"
+    elif exit_code == 0:
+        reason = "test command did not report a passing test summary"
     else:
         reason = "test command did not report a test failure"
     return {
         "collected": collected, "skipped": skipped, "collection_error": collection_error,
-        "failed": failed, "errors": errors,
+        "failed": failed, "errors": errors, "failed_tests": list(failed_tests),
+        "failed_tests_overflow": overflow,
         "red_valid": red_valid, "green_valid": green_valid, "reason": reason,
     }
 

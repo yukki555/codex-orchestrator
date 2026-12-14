@@ -4,8 +4,6 @@ import json
 import os
 import re
 import sys
-
-from itertools import islice
 from pathlib import Path
 
 from .context_telemetry import _read_line_arg, _read_path, is_child_payload
@@ -28,8 +26,11 @@ _BINARY_EXTENSIONS = frozenset("""
 """.split())
 _DISABLED_VALUES = {"0", "off", "false", "no"}
 _LINE_COUNT_MAX_BYTES = 2 * 1024 * 1024
+_SLICE_PREFIX_MAX_BYTES = 8 * 1024 * 1024
 _SHORT_FILE_MAX_BYTES = 65536
 _MAX_SLICE_BYTES = 32768
+_RUN_MARKERS = ("summary.json", "parallel-summary.json")
+_RUN_ARTIFACTS = {*_RUN_MARKERS, "last_message.md", "changes.patch", "verification.json", "stderr.log"}
 
 
 def _positive_env_int(environ, name, default):
@@ -40,8 +41,55 @@ def _positive_env_int(environ, name, default):
     return value if value > 0 else default
 
 
+def _run_marker(path):
+    """Inspect only top-level fields, even when a large receipt exceeds the prefix."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as stream:
+            prefix = stream.read(8192).decode("utf-8", errors="ignore").lstrip()
+        if not prefix.startswith("{"):
+            return False
+        decoder = json.JSONDecoder()
+        fields = {}
+        rest = prefix[1:].lstrip()
+        while rest and not rest.startswith("}"):
+            key, end = decoder.raw_decode(rest)
+            rest = rest[end:].lstrip()
+            if not isinstance(key, str) or not rest.startswith(":"):
+                return False
+            rest = rest[1:].lstrip()
+            if path.name == "parallel-summary.json" and rest.startswith("["):
+                fields[key] = True
+                if "tasks" in fields and ("merge_check" in fields or "merge_checks" in fields):
+                    return True
+            value, end = decoder.raw_decode(rest)
+            if path.name == "summary.json":
+                fields[key] = value
+                if isinstance(fields.get("invocation_id"), str) and fields["invocation_id"].strip():
+                    return True
+                if (isinstance(fields.get("mode"), str) and isinstance(fields.get("out_dir"), str)
+                        and ("codex_exit_code" in fields or "status" in fields)
+                        and Path(fields["out_dir"]).resolve() == path.parent):
+                    return True
+            rest = rest[end:].lstrip()
+            if not rest.startswith(","):
+                break
+            rest = rest[1:].lstrip()
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        pass
+    return False
+
+
 def _is_exempt_path(path, environ):
     real_path = Path(os.path.realpath(path))
+    if real_path.name in _RUN_ARTIFACTS:
+        parent = real_path.parent
+        run_dirs = [parent]
+        if parent.name.startswith("attempt-") and parent.parent.name == "attempts":
+            run_dirs.append(parent.parent.parent)
+        if any(_run_marker(root / marker) for root in run_dirs for marker in _RUN_MARKERS):
+            return True
     normalized = Path(path).absolute()
     gemini = Path(environ.get("HOME") or Path.home()).expanduser() / ".gemini"
     roots = ["/tmp/codex-orchestrator", "/private/tmp/codex-orchestrator"]
@@ -57,14 +105,16 @@ def _is_exempt_path(path, environ):
 
 
 def _offset_slice_overflows(path, byte_offset, start, end, max_slice):
-    """Return None if reaching the starting line exceeds the scan budget."""
+    """Return None if the starting line cannot be reached within the scan budget."""
+    if start - 1 > _SLICE_PREFIX_MAX_BYTES:
+        return None
     with open(path, "rb") as stream:
         stream.seek(byte_offset)
-        scan_budget = _LINE_COUNT_MAX_BYTES
+        scan_budget = _SLICE_PREFIX_MAX_BYTES
         for _ in range(start - 1):
             line = stream.readline(scan_budget + 1)
             if not line:
-                return False
+                return None
             scan_budget -= len(line)
             if scan_budget < 0:
                 return None
@@ -119,37 +169,31 @@ def evaluate_read_guard(payload, *, environ=None):
         bounded = end is not None and 0 < end - start + 1 <= max_span
         line_count = ""
         slice_overflow = False
-        if byte_offset > 0:
-            if max(0, size - byte_offset) <= max_slice:
-                return allow
-            if bounded and valid_start:
-                slice_overflow = _offset_slice_overflows(path, byte_offset, start, end, max_slice)
-                if slice_overflow is False:
-                    return allow
-        elif (bounded and size <= max_slice) or (not bounded and size <= max_bytes):
+        if byte_offset > 0 and 0 <= size - byte_offset <= max_slice:
             return allow
-        elif size <= _LINE_COUNT_MAX_BYTES:
-            with open(path, "rb") as stream:
-                if bounded:
-                    slice_bytes = 0
-                    for line in islice(stream, start - 1, end):
-                        slice_bytes += len(line)
-                        if slice_bytes > max_slice:
-                            break
-                    else:
-                        return allow
-                    slice_overflow = True
-                else:
-                    count = longest = 0
-                    for line in stream:
-                        count += 1
-                        longest = max(longest, len(line))
-                    line_count = f"，{count:,} 行"
-                    if (size <= _SHORT_FILE_MAX_BYTES and count <= min(max_span, 200)
-                            and longest <= 1024 and size <= max(max_bytes, count * 512)):
-                        return allow
-        elif bounded:
+        if not 0 <= byte_offset <= size:
             slice_overflow = None
+        elif bounded and valid_start:
+            if size <= max_slice:
+                return allow
+            try:
+                slice_overflow = _offset_slice_overflows(path, byte_offset, start, end, max_slice)
+            except OSError:
+                slice_overflow = None
+            if slice_overflow is False:
+                return allow
+        elif byte_offset == 0 and size <= max_bytes:
+            return allow
+        elif byte_offset == 0 and size <= _LINE_COUNT_MAX_BYTES:
+            with open(path, "rb") as stream:
+                count = longest = 0
+                for line in stream:
+                    count += 1
+                    longest = max(longest, len(line))
+                line_count = f"，{count:,} 行"
+                if (size <= _SHORT_FILE_MAX_BYTES and count <= min(max_span, 200)
+                        and longest <= 1024 and size <= max(max_bytes, count * 512)):
+                    return allow
         if slice_overflow is None:
             guidance = f"无法确认所选片段不超过 {max_slice:,} 字节。请直接"
         elif slice_overflow:

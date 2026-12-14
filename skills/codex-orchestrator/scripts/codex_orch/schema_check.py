@@ -5,6 +5,11 @@ import json
 import sys
 from pathlib import Path
 
+if __package__:
+    from .env import redact_secrets
+else:  # Direct preflight CLI.
+    from env import redact_secrets
+
 
 SUPPORTED_SCHEMA_KEYWORDS = frozenset({
     "$schema", "title", "description", "type", "enum", "required", "properties",
@@ -21,6 +26,18 @@ def _reject_constant(token: str):
 
 def _load_json(text: str):
     return json.loads(text, parse_constant=_reject_constant)
+
+
+def _preview(text, limit):
+    safe = redact_secrets(text)
+    return safe if len(safe) <= limit else safe[:limit - 3] + "..."
+
+
+def _property_path(path, key):
+    if redact_secrets(key) != key:
+        return path + '["[REDACTED]"]'
+    label = "." + key if key.isidentifier() else f"[{json.dumps(key)}]"
+    return path + (label if len(label) <= 80 else label[:77] + "...")
 
 
 def _check_node(node, path: str) -> None:
@@ -54,8 +71,7 @@ def _check_node(node, path: str) -> None:
         if not isinstance(properties, dict):
             raise ValueError(f"expected an object at {path}.properties")
         for key, child in properties.items():
-            suffix = f".{key}" if key.isidentifier() else f"[{json.dumps(key)}]"
-            _check_node(child, f"{path}.properties{suffix}")
+            _check_node(child, _property_path(f"{path}.properties", key))
     for keyword in ("additionalProperties", "items"):
         if keyword in node and not isinstance(node[keyword], bool):
             _check_node(node[keyword], f"{path}.{keyword}")
@@ -69,7 +85,7 @@ def preflight_schema(schema_path: str | Path) -> tuple[dict | None, str | None]:
         schema = _load_json(path.read_text(encoding="utf-8"))
         _check_node(schema, "$")
     except (OSError, ValueError, RecursionError) as exc:
-        return None, f"invalid schema {path}: {exc}"
+        return None, _preview(f"invalid schema {path}: {exc}", 512)
     return schema, None
 
 
@@ -87,9 +103,9 @@ def _json_equal(left, right) -> bool:
     return left == right
 
 
-def matches_schema(value, schema) -> bool:
+def _mismatch(value, schema, path="$") -> str | None:
     if isinstance(schema, bool):
-        return schema
+        return None if schema else f"{path}: value is not allowed"
     value_types = {
         dict: ("object",),
         list: ("array",),
@@ -99,25 +115,37 @@ def matches_schema(value, schema) -> bool:
         bool: ("boolean",),
         type(None): ("null",),
     }
-    actual = value_types.get(type(value), ())
+    actual = value_types.get(type(value), (type(value).__name__,))
     if type(value) is float and value.is_integer():
         actual += ("integer",)
     if "type" in schema:
         declared = schema["type"]
         types = declared if isinstance(declared, list) else [declared]
         if not any(name in actual for name in types):
-            return False
+            return f"{path}: expected {' or '.join(types)}, got {actual[0]}"
     if "enum" in schema and not any(_json_equal(value, member) for member in schema["enum"]):
-        return False
+        return f"{path}: enum mismatch, expected one of {_preview(json.dumps(schema['enum']), 160)}"
     if isinstance(value, dict):
-        if any(key not in value for key in schema.get("required", ())):
-            return False
+        for key in schema.get("required", ()):
+            if key not in value:
+                return f"{_property_path(path, key)}: missing required key"
         properties = schema.get("properties", {})
         additional = schema.get("additionalProperties", True)
-        return all(matches_schema(item, properties.get(key, additional)) for key, item in value.items())
+        for key, item in value.items():
+            child_path = _property_path(path, key)
+            if key not in properties and additional is False:
+                return f"{child_path}: unexpected additional property"
+            if error := _mismatch(item, properties.get(key, additional), child_path):
+                return error
     if isinstance(value, list) and "items" in schema:
-        return all(matches_schema(item, schema["items"]) for item in value)
-    return True
+        for index, item in enumerate(value):
+            if error := _mismatch(item, schema["items"], f"{path}[{index}]"):
+                return error
+    return None
+
+
+def matches_schema(value, schema) -> bool:
+    return _mismatch(value, schema) is None
 
 
 def validate_last_message(
@@ -132,8 +160,8 @@ def validate_last_message(
         if error is not None:
             return False, error, None
         try:
-            if not matches_schema(instance, schema):
-                return False, "last message does not match the JSON Schema", None
+            if mismatch := _mismatch(instance, schema):
+                return False, f"last message does not match the JSON Schema at {_preview(mismatch, 512)}", None
         except RecursionError:
             return False, "last message exceeds JSON Schema validation nesting limits", None
     return True, None, instance

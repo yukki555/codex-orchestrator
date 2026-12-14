@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import mean
 
 from . import env
-from .single_runner import MAX_DURABLE_SUMMARY_BYTES, RUNS_DIR, _uncached_input
+from .single_runner import MAX_DURABLE_SUMMARY_BYTES, RUNS_DIR, _summary_uncached_input
 
 
 MAX_SUMMARY_BYTES = MAX_DURABLE_SUMMARY_BYTES
@@ -232,9 +232,7 @@ def _metrics(attempts: list[dict]) -> dict:
         if attempt.get("usage_reported") is False:
             continue
         tokens = _object(attempt.get("tokens"))
-        sample = tokens.get("uncached_input")
-        if type(sample) is not int or sample < 0:
-            sample = _uncached_input(tokens.get("input"), tokens.get("cached"))
+        sample = _summary_uncached_input(tokens, attempt.get("usage_reported"))
         if sample is not None:
             uncached.append(sample)
 
@@ -242,6 +240,7 @@ def _metrics(attempts: list[dict]) -> dict:
         "attempts": len(attempts),
         "status_counts": dict(sorted(status_counts.items(), key=lambda item: (-item[1], item[0]))),
         "completed": completed,
+        "blocked_verdicts": sum(attempt.get("model_verdict") == "blocked" for attempt in attempts),
         "completion_rate": _rate(completed, len(attempts)),
         "resumes": resumes,
         "verified_attempts": verified_attempts,
@@ -298,7 +297,7 @@ def _print_table(report: dict) -> None:
             return "-"
         return f"{value:.{places}f}" if isinstance(value, float) else str(value)
 
-    rows = [("Mode", "Model", "Effort", "Attempts", "Completed", "Resumes", "Verified",
+    rows = [("Mode", "Model", "Effort", "Attempts", "Completed", "Blocked", "Resumes", "Verified",
              "TDD", "Avg s (n)", "Avg uncached (n)", "Non-ok")]
     for item in [report["overall"], *report["groups"]]:
         labels = tuple(ascii(item[field])[1:-1] for field in ("mode", "model", "effort")) if "mode" in item else (
@@ -306,7 +305,7 @@ def _print_table(report: dict) -> None:
         non_ok = ", ".join(f"{ascii(status)[1:-1]}={count}"
                            for status, count in item["status_counts"].items() if status != "ok") or "-"
         rows.append((*labels, str(item["attempts"]), f"{item['completed']} ({rate(item['completion_rate'])})",
-                     str(item["resumes"]),
+                     str(item["blocked_verdicts"]), str(item["resumes"]),
                      f"{item['verified_passed']}/{item['verified_attempts']} ({rate(item['verification_pass_rate'])})",
                      f"{item['tdd_passed']}/{item['tdd_attempts']} ({rate(item['tdd_pass_rate'])})",
                      f"{average(item['avg_duration_s'], 3)} ({item['duration_samples']})",

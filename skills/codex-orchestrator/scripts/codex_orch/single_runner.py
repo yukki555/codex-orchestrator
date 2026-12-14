@@ -56,10 +56,10 @@ USAGE = f"""run_codex.sh v{__version__}
 
 Usage:
   run_codex.sh consult   --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
-  run_codex.sh implement --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
+  run_codex.sh implement --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [--sandbox workspace-write|danger-full-access] [options]
   run_codex.sh review    --dir <DIR> [--uncommitted | --base <BRANCH> | --commit <SHA> | --tree]
                          [--spec <FILE> | --prompt <TEXT>] [options]
-  run_codex.sh resume    --dir <DIR> (--id <SESSION_ID> | --last) (--spec <FILE> | --prompt <TEXT>) [--sandbox read-only|workspace-write] [options]
+  run_codex.sh resume    --dir <DIR> (--id <SESSION_ID> | --last) (--spec <FILE> | --prompt <TEXT>) [--sandbox read-only|workspace-write|danger-full-access] [options]
   run_codex.sh research  --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
   run_codex.sh critique  --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
   run_codex.sh analyze   --dir <DIR> (--spec <FILE> | --prompt <TEXT>) [options]
@@ -71,9 +71,10 @@ Common options:
   --spec <FILE> | --prompt <TEXT>
                            Prompt passed via stdin
   --model <MODEL|inherit>  Codex model override
-  --effort <LEVEL>         low|medium|high|xhigh|max|ultra|inherit
+  --effort <LEVEL>         low|medium|high|xhigh|max|ultra|persistent|inherit
   --verbosity <LEVEL>      low|medium|high|inherit (defaults by mode)
   --fast                   Use the configured fast preset for unset model/effort
+                           This reduces effort to medium. The default speed tier is already fast.
   --speed <TIER>           default|fast|ultrafast|inherit
   --profiles-file <FILE>   Override the bundled execution profiles
   --profile <NAME>         Codex config profile
@@ -86,15 +87,15 @@ Common options:
   --worktree               Run in a managed Git worktree (unavailable for resume)
   -c, --config <k=v>       Additional Codex TOML configuration (repeatable)
   --timeout <SECONDS>      Wall timeout (mode default if omitted, 0 disables, exit 124)
-  --stall-timeout <SECONDS> Event stream idle timeout (exit 125)
+  --stall-timeout <SECONDS> Event stream idle timeout (defaults by mode and effort, 0 disables, exit 125)
   --stdout-mode <MODE>     auto|compact|facts|full
                            implement defaults to facts.
                            review/critique/research/analyze/resume default to compact.
                            consult and the default use auto.
   --invocation-id <ID>     Non-empty run ID (defaults to a random UUID4 hex ID)
-  --max-cmds <N>           Prompt command budget (0 disables the footer)
+  --max-cmds <N>           Soft command budget (0 skips guidance, keeps sandbox rules)
   --no-clarity-footer      Skip the Output Clarity Contract in exec prompts
-  --add-dir <DIR>          Writable directory for implement or writable resume (repeatable)
+  --add-dir <DIR>          Writable directory for implement or workspace-write resume (repeatable)
   --structured | --schema <FILE>
                            Validate output with a bundled or custom JSON Schema
   -i, --image <FILE>       Attach a readable image (repeatable)
@@ -105,8 +106,9 @@ Common options:
 Review uses read-only exec for --tree, non-Git directories, or with a prompt,
 schema, image, or positive command budget. Otherwise it uses native Git review
 with --uncommitted as the default target.
-Resume uses a read-only sandbox by default. Writable resume inherits prior
-writable directories when --add-dir is omitted and a prior summary is available.
+Implement defaults to workspace-write and resume defaults to read-only.
+Only workspace-write resume inherits prior writable directories when --add-dir
+is omitted and a prior summary is available.
 
 Host proof-of-work options (implement):
   --contract <FILE>        Use an explicit contract file
@@ -123,26 +125,32 @@ Host proof-of-work options (implement):
   --tdd-allow-skips        Allow skipped tests during GREEN
 """
 
-_EXECUTION_DISCIPLINE_RULES = """- Never run broad repo scans (rg --files, find, ls -R) when exact paths are already named above.
-- Prefer targeted line slices or rg searches over dumping whole large files to stdout.
-- Treat verified inline snapshots/metrics in this prompt as ground truth; do not re-read them unless checking a discrepancy.
-- Stop once required findings or verification checks are complete.
-- Do NOT read ~/.codex/skills/* or probe/scan host disks for missing runtimes when environment facts are given in the Spec.
+_EXECUTION_DISCIPLINE_RULES = """- Start with the supplied evidence. Inspect additional callers, dependencies, tests, or counterexamples whenever they could affect correctness or completeness.
+- Keep individual shell and tool outputs focused so important lines are not truncated.
+- Report unresolved evidence gaps and checks you did not run.
+"""
+
+_OFFLINE_SANDBOX_RULES = """- When the Spec provides environment facts, avoid unrelated skill discovery under ~/.codex/skills/* or ~/.agents/skills/* or host-wide runtime scans unless explicitly required.
+- The offline sandbox (network_access=false) blocks external network and DNS calls, binding local ports (127.0.0.1), and launching GUI apps or browsers (ego-browser, Chrome). Use offline unit or synthetic checks and leave live network and browser checks to host verification.
+"""
+
+_WEB_SEARCH_SANDBOX_RULES = """- Native web_search is enabled for current external evidence. Cite exact URLs.
+- Local shell commands remain sandboxed (network_access=false). Do not bind localhost ports (127.0.0.1) or launch GUI browsers.
+- Stay within the Spec scope. Avoid unrelated skill discovery under ~/.codex/skills/* or ~/.agents/skills/* or host-wide disk scans unless needed for the Spec.
+"""
+
+_FULL_ACCESS_SANDBOX_RULES = """- Avoid unrelated skill discovery under ~/.codex/skills/* or ~/.agents/skills/* or host-wide disk scans unless needed for the Spec.
+- Full-access local verification is enabled. You may bind temporary localhost ports and use ego-browser to inspect rendered desktop and mobile viewports.
+- Stop temporary servers and close TaskSpaces with task.finish() before exiting. Stay strictly within the Spec scope. Never touch remote clusters or unrelated files.
 """
 
 BUDGET_FOOTER = (
     "\n## Execution Budget\n"
-    "- Prefer batching multi-file reads, searches, and JSON/log parsing into focused python3 or shell commands "
-    "(~{max_cmds} commands as a soft guideline, not a hard cutoff) instead of sequential per-file calls.\n"
+    "- Batch related work where practical. Use ~{max_cmds} commands as a soft guideline.\n"
     + _EXECUTION_DISCIPLINE_RULES
 )
 
-DISCIPLINE_FOOTER = (
-    "\n## Execution Discipline\n"
-    "- Prefer batching multi-file reads, searches, and JSON/log parsing into focused python3 or shell commands "
-    "instead of sequential per-file calls.\n"
-    + _EXECUTION_DISCIPLINE_RULES
-)
+DISCIPLINE_FOOTER = "\n## Execution Guidance\n" + _EXECUTION_DISCIPLINE_RULES
 
 OUTPUT_CLARITY_FOOTER = """
 ## Output Clarity Contract
@@ -153,9 +161,8 @@ OUTPUT_CLARITY_FOOTER = """
 
 
 DEFAULT_REVIEW = (
-    "Review for correctness bugs, edge cases, regressions (including DDP, numerical, and shape "
-    "behavior where relevant), backward-compatibility breaks, and missing tests. Prioritize "
-    "actionable findings and cite file locations."
+    "Review for correctness bugs, edge cases, regressions, backward-compatibility breaks, and missing tests. "
+    "Prioritize actionable findings and cite file locations."
 )
 
 
@@ -187,7 +194,7 @@ class Options:
     keep_worktree: bool = False
     config: list[str] = field(default_factory=list)
     timeout: int | None = None
-    stall_timeout: int = 0
+    stall_timeout: int | None = None
     stdout_mode: str = ""
     no_clarity_footer: bool = False
     no_budget_footer: bool = False
@@ -207,7 +214,7 @@ class Options:
     review_engine: str = ""
     id: str = ""
     last: bool = False
-    sandbox: str = "read-only"
+    sandbox: str = ""
     contract: str | None = None
     allowed_path: list[str] = field(default_factory=list)
     protected_path: list[str] = field(default_factory=list)
@@ -232,9 +239,9 @@ class Options:
     @property
     def sandbox_desc(self):
         if self.mode == "resume":
-            return self.sandbox
+            return self.sandbox or "read-only"
         if self.mode == "implement":
-            return "workspace-write"
+            return self.sandbox or "workspace-write"
         return "review-default" if self.review_engine == "native-review" else "read-only"
 
 
@@ -260,8 +267,8 @@ ENUM_FLAGS = {
     "speed": ("default", "fast", "ultrafast", "inherit"),
     "stdout-mode": ("auto", "compact", "facts", "full"),
 }
-POSITIVE_FLAGS = {"stall-timeout", "verify-timeout"}
-NONNEGATIVE_FLAGS = {"timeout", "max-cmds"}
+POSITIVE_FLAGS = {"verify-timeout"}
+NONNEGATIVE_FLAGS = {"timeout", "stall-timeout", "max-cmds"}
 
 
 def parse_args(argv):
@@ -388,6 +395,8 @@ class PriorSession:
     summary_path: str
     effort: str = ""
     model_provider: str = ""
+    mode: str = ""
+    schema_mode: str = ""
 
 
 def _session_summaries(root: Path, *, max_depth: int):
@@ -407,12 +416,19 @@ def _session_summaries(root: Path, *, max_depth: int):
 
 
 def _uncached_input(input_tokens, cached_tokens) -> int | None:
-    if type(input_tokens) is int and input_tokens >= 0:
-        if type(cached_tokens) is int and cached_tokens >= 0:
-            return max(0, input_tokens - cached_tokens)
-        if input_tokens == 0:
-            return 0
+    if type(input_tokens) is int and type(cached_tokens) is int and 0 <= cached_tokens <= input_tokens:
+        return input_tokens - cached_tokens
     return None
+
+
+def _summary_uncached_input(tokens, usage_reported):
+    value = tokens.get("uncached_input")
+    if type(value) is int and value >= 0:
+        return value
+    # A modern receipt can explicitly mark partial per-turn cache data as unknown.
+    if usage_reported is True and "uncached_input" in tokens and value is None:
+        return None
+    return _uncached_input(tokens.get("input"), tokens.get("cached"))
 
 
 def _prior_input_tokens(raw) -> int:
@@ -540,15 +556,16 @@ def prior_session(thread_id, *, inherit_dirs, out_dir: Path | None = None,
             raw_input = tokens.get("input")
             input_tokens = (None if type(usage_reported) is bool and raw_input is None
                             else _prior_input_tokens(raw_input))
-            uncached = tokens.get("uncached_input")
-            if type(uncached) is not int or uncached < 0:
-                uncached = _uncached_input(tokens.get("input"), tokens.get("cached"))
+            uncached = _summary_uncached_input(tokens, usage_reported)
             if uncached is None and usage_reported is not True:
                 uncached = input_tokens
             model_provider = data.get("model_provider")
+            schema_mode = data.get("schema_mode", data.get("mode"))
             return PriorSession(found_id, model, add_dirs, input_tokens, uncached,
                                 status if isinstance(status, str) else "", _immutable_summary_path(path, data),
-                                effort=effort, model_provider=model_provider if isinstance(model_provider, str) else "")
+                                effort=effort, model_provider=model_provider if isinstance(model_provider, str) else "",
+                                mode=data.get("mode") if data.get("mode") in MODES else "",
+                                schema_mode=schema_mode if schema_mode in MODES else "")
     return None
 
 
@@ -663,6 +680,7 @@ class Run:
     provenance: dict = field(default_factory=dict)
     model_provider: str = ""
     reasoning_summary: str | None = None
+    schema_mode: str = ""
 
 
 def _codex_home() -> Path:
@@ -750,10 +768,10 @@ def _resolve_model_provider(opts: Options, prior: PriorSession | None) -> str:
     if not opts.ignore_user_config and _user_config_sets_model_provider():
         return ""
     if opts.mode == "resume":
-        if prior is not None:
-            provider = prior.model_provider
-        else:
-            provider = _rollout_model_provider(opts.id) if opts.id else ""
+        provider = prior.model_provider.strip() if prior else ""
+        thread_id = prior.thread_id if prior else opts.id
+        if not provider and thread_id:
+            provider = _rollout_model_provider(thread_id)
         return HTTPS_PROXY_MODEL_PROVIDER if provider == HTTPS_PROXY_MODEL_PROVIDER else ""
     transport = os.environ.get("CODEX_ORCH_TRANSPORT", "auto").strip().lower()
     if transport == "https" or (transport in ("", "auto") and _loopback_proxy_applies()):
@@ -796,29 +814,15 @@ def preflight(options):
     if options.mode not in config["valid_modes"]:
         raise UsageError(f"invalid mode: {options.mode!r}")
     if options.effort and options.effort not in config["valid_efforts"]:
-        raise UsageError(f"invalid --effort '{options.effort}'. GPT-6.2 models require one of: "
-                         "low, medium, high, xhigh, max, ultra (or 'inherit').")
+        efforts = [item for item in config["valid_efforts"] if item != "inherit"]
+        raise UsageError(f"invalid --effort '{options.effort}'. Supported efforts: "
+                         f"{', '.join(efforts)} (or 'inherit').")
     if options.stdout_mode and options.stdout_mode not in config.get("valid_stdout_modes", profiles.STDOUT_MODES):
         raise UsageError(f"invalid --stdout-mode: {options.stdout_mode!r}")
     if not options.stdout_mode:
         options.stdout_mode = profiles.default_stdout_mode(config, mode=options.mode)
     if options.spec and (Path(options.spec).is_dir() or not os.access(options.spec, os.R_OK)):
         raise UsageError(f"spec file is missing or unreadable: {options.spec}")
-    if options.structured:
-        if options.schema is not None:
-            raise UsageError("--structured and --schema are mutually exclusive")
-        options.schema = str(SCRIPT_DIR.parent / "references" / profiles.bundled_schema_filename(config, options.mode))
-    if options.schema == "":
-        raise UsageError("--schema requires a non-empty path")
-    if options.schema is not None:
-        _, error = schema_check.preflight_schema(options.schema)
-        if error:
-            path = Path(options.schema)
-            if not path.is_file() or not os.access(path, os.R_OK):
-                error += f"\nError: schema file is missing or unreadable: {options.schema}"
-            raise UsageError(error, raw=True)
-        if not options.structured:
-            options.schema = os.path.realpath(options.schema)
     if options.mode != "review" and not (options.spec or options.prompt):
         raise UsageError(f"mode '{options.mode}' requires --spec <FILE> or --prompt <TEXT>")
     if options.mode == "resume":
@@ -828,61 +832,20 @@ def preflight(options):
             raise UsageError("--id and --last are mutually exclusive")
         if not options.id and not options.last:
             raise UsageError("'resume' mode requires --id <SESSION_ID> or --last")
-        if options.sandbox not in ("read-only", "workspace-write"):
-            raise UsageError("--sandbox must be 'read-only' or 'workspace-write'")
-    if options.add_dir:
-        if options.mode != "implement" and not (options.mode == "resume" and options.sandbox == "workspace-write"):
-            raise UsageError("--add-dir requires implement or resume with --sandbox workspace-write")
-        for directory in options.add_dir:
-            if not directory or not Path(directory).is_dir() or not os.access(directory, os.X_OK):
-                raise UsageError(f"--add-dir path is not an accessible directory: {directory}")
-        options.add_dir = list(dict.fromkeys(map(os.path.realpath, options.add_dir)))
-
-    inside_worktree = False
-    try:
-        probe = git(target, "rev-parse", "--is-inside-work-tree")
-        is_git = probe.returncode == 0
-        inside_worktree = is_git and probe.stdout.strip() == b"true"
-    except FileNotFoundError:
-        is_git = False
-    if options.mode == "review":
-        options.review_target = options.review_target or "uncommitted"
-        if not is_git and options.review_target in ("base", "commit"):
-            raise UsageError("--base and --commit require a Git repository")
-        custom = options.schema or options.spec or options.prompt or options.image or options.max_cmds
-        options.review_engine = (
-            "read-only-exec" if custom or not is_git or options.review_target == "tree" else "native-review"
-        )
-    if options.max_cmds == 0:
-        options.no_budget_footer = True
-    elif options.max_cmds is None:
-        options.max_cmds = profiles.default_max_cmds(config, mode=options.mode, review_engine=options.review_engine)
-
-    for choice, filename in ((options.config_choice, "config.toml"), (options.rules_choice, "rules")):
-        if choice in ("--use-user-config", "--use-rules"):
-            path = Path(os.environ.get("HOME", "")) / ".codex" / filename
-            if path.exists() and not os.access(path, os.R_OK):
-                raise UsageError(f"{choice} requires read access to {path}")
-    if options.mode == "implement" and os.environ.get("CODEX_ORCH_ALLOW_INPLACE_SELF_EDIT") != "1":
-        writable = [Path(d) for d in options.add_dir]
-        if not (options.worktree or options.tdd):
-            writable.insert(0, target)
-        for directory in writable:
-            common = Path(os.path.commonpath((directory, SCRIPT_DIR)))
-            if common in (directory, SCRIPT_DIR):
-                raise UsageError(f"the writable directory {directory} overlaps the running orchestrator scripts. "
-                                 "Pass --worktree or run from a frozen /tmp copy of the scripts.")
+        if options.sandbox and options.sandbox not in ("read-only", "workspace-write", "danger-full-access"):
+            raise UsageError("--sandbox must be 'read-only', 'workspace-write', or 'danger-full-access'")
+    elif options.mode == "implement":
+        if options.sandbox and options.sandbox not in ("workspace-write", "danger-full-access"):
+            raise UsageError("implement --sandbox must be 'workspace-write' or 'danger-full-access'")
+    elif options.sandbox and options.sandbox != "read-only":
+        raise UsageError(f"mode '{options.mode}' does not support --sandbox '{options.sandbox}'")
 
     out = Path(options.out_dir or RUNS_DIR / f"{options.mode}-{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}").absolute()
-    mode_timeout = profiles.default_timeout(config, mode=options.mode)
-    host = preflight_host(options, target, inside_worktree, out, mode_timeout=mode_timeout)
-    if options.timeout is None:
-        options.timeout = mode_timeout
     prior = None
     bloat_reasons = []
     if options.mode == "resume":
         prior = prior_session(
-            options.id, inherit_dirs=options.sandbox == "workspace-write" and not options.add_dir,
+            options.id, inherit_dirs=options.sandbox_desc == "workspace-write" and not options.add_dir,
             out_dir=out if options.out_dir else None, target_dir=target if options.last else None,
         )
         if prior is not None:
@@ -899,6 +862,77 @@ def preflight(options):
                 )
             if prior.status in ("timeout", "stall_timeout"):
                 bloat_reasons.append(f"prior session ended with status '{prior.status}'")
+
+    schema_mode = prior.schema_mode if prior and prior.schema_mode in config["valid_modes"] else options.mode
+    if options.structured:
+        if options.schema is not None:
+            raise UsageError("--structured and --schema are mutually exclusive")
+        options.schema = str(SCRIPT_DIR.parent / "references" / profiles.bundled_schema_filename(config, schema_mode))
+    if options.schema == "":
+        raise UsageError("--schema requires a non-empty path")
+    if options.schema is not None:
+        _, error = schema_check.preflight_schema(options.schema)
+        if error:
+            path = Path(options.schema)
+            if not path.is_file() or not os.access(path, os.R_OK):
+                error += f"\nError: schema file is missing or unreadable: {options.schema}"
+            raise UsageError(error, raw=True)
+        if not options.structured:
+            options.schema = os.path.realpath(options.schema)
+    if options.add_dir:
+        if options.mode != "implement" and not (options.mode == "resume" and options.sandbox_desc == "workspace-write"):
+            raise UsageError("--add-dir requires implement or resume with --sandbox workspace-write")
+        for directory in options.add_dir:
+            if not directory or not Path(directory).is_dir() or not os.access(directory, os.X_OK):
+                raise UsageError(f"--add-dir path is not an accessible directory: {directory}")
+        options.add_dir = list(dict.fromkeys(map(os.path.realpath, options.add_dir)))
+
+    inside_worktree = False
+    try:
+        probe = git(target, "rev-parse", "--is-inside-work-tree")
+        is_git = probe.returncode == 0
+        inside_worktree = is_git and probe.stdout.strip() == b"true"
+    except FileNotFoundError:
+        is_git = False
+    if options.mode == "review":
+        options.review_target = options.review_target or "uncommitted"
+        if options.review_target in ("base", "commit"):
+            if not is_git:
+                raise UsageError("--base and --commit require a Git repository")
+            ref = f"{options.review_arg}^{{commit}}"
+            if not options.review_arg or git(target, "rev-parse", "--verify", "--end-of-options", ref).returncode:
+                raise UsageError(f"invalid --{options.review_target} Git commit reference: {options.review_arg!r}")
+        custom = options.schema or options.spec or options.prompt or options.image
+        options.review_engine = (
+            "read-only-exec" if custom or not is_git or options.review_target == "tree" else "native-review"
+        )
+    if options.max_cmds == 0:
+        options.no_budget_footer = True
+    elif options.max_cmds is None:
+        options.max_cmds = profiles.default_max_cmds(config, mode=options.mode, review_engine=options.review_engine)
+
+    for choice, filename in ((options.config_choice, "config.toml"), (options.rules_choice, "rules")):
+        if choice in ("--use-user-config", "--use-rules"):
+            path = _codex_home() / filename
+            if path.exists() and not os.access(path, os.R_OK):
+                raise UsageError(f"{choice} requires read access to {path}")
+    if (options.sandbox_desc in ("workspace-write", "danger-full-access")
+            and os.environ.get("CODEX_ORCH_ALLOW_INPLACE_SELF_EDIT") != "1"):
+        writable = [Path(d) for d in options.add_dir]
+        if not (options.worktree or options.tdd):
+            writable.insert(0, target)
+        for directory in writable:
+            common = Path(os.path.commonpath((directory, SCRIPT_DIR)))
+            if common in (directory, SCRIPT_DIR):
+                advice = ("Run from a frozen /tmp copy of the scripts." if options.mode == "resume" else
+                          "Pass --worktree or run from a frozen /tmp copy of the scripts.")
+                raise UsageError(f"the writable directory {directory} overlaps the running orchestrator scripts. "
+                                 f"{advice}")
+
+    mode_timeout = profiles.default_timeout(config, mode=options.mode)
+    host = preflight_host(options, target, inside_worktree, out, mode_timeout=mode_timeout)
+    if options.timeout is None:
+        options.timeout = mode_timeout
     speed_explicit = bool(options.speed)
     model, effort, speed, warnings = profiles.resolve_execution_profile(
         config, mode=options.mode, model=options.model or None, effort=options.effort or None,
@@ -906,6 +940,13 @@ def preflight(options):
         profile_name=options.profile or None, prior_model=(prior.model or None) if prior else None,
         prior_effort=(prior.effort or None) if prior else None,
     )
+    if options.stall_timeout is None:
+        mode_stall = profiles.default_stall_timeout(config, mode=options.mode)
+        if effort == "persistent":
+            mode_stall = 0
+        elif effort in ("max", "ultra") and mode_stall > 0:
+            mode_stall = max(mode_stall, 1200)
+        options.stall_timeout = mode_stall
     verbosity, verbosity_warnings = profiles.resolve_verbosity(
         config, mode=options.mode, model=model, verbosity=options.verbosity or None,
         profile_name=options.profile or None,
@@ -918,11 +959,11 @@ def preflight(options):
     if bloat_reasons:
         advice = ("start a fresh implement from compact facts if progress stalls."
                   if (prior.input_tokens or 0) >= RESUME_CUMULATIVE_INPUT_THRESHOLD
-                  else "prefer a fresh implement/consult run to avoid context bloat.")
+                  else "consider a fresh implement/consult run.")
         print(f"warning: resuming thread {prior.thread_id} despite {', '.join(bloat_reasons)}; "
-              f"{advice}", file=sys.stderr)
+              f"token counts reflect cumulative billed usage. {advice}", file=sys.stderr)
     run = Run(options, target, out, is_git, executable, model, effort, speed, speed_explicit, verbosity, host,
-              prior, bloat_reasons, model_provider=_resolve_model_provider(options, prior),
+              prior, bloat_reasons, schema_mode=schema_mode, model_provider=_resolve_model_provider(options, prior),
               reasoning_summary=_resolve_reasoning_summary(options, config, model, prior))
     run.provenance = live_state.extract_wrapper_provenance(run, config)
     return run
@@ -1207,7 +1248,8 @@ def shell_quote(word):
 def review_prompt(run):
     precedence = ("\n## Instruction Precedence\n\nHonor applicable repository and project instructions "
                   "(AGENTS.md) unless the user or task spec explicitly overrides them. "
-                  "You MUST NOT read ~/.codex/skills/*.\n\n")
+                  "Avoid unrelated skill discovery under ~/.codex/skills/* or ~/.agents/skills/* "
+                  "unless explicitly required by the task or applicable repository instructions.\n\n")
     if not run.is_git:
         inventory = non_git.inventory(run.target, run.out.resolve())
         header = f"# Code Review Target\n\nReview the workspace files in place.\nFile inventory: {inventory}\n"
@@ -1243,6 +1285,8 @@ def review_prompt(run):
         instructions = f"Inspect with `git status --short` and `git show {shell_quote(arg)}`.\n"
         commands = [("show", "--stat", "--format=medium", "--end-of-options", arg)]
     snapshot = []
+    total = 0
+    omit_index = -1
     for command in [("status", "--short"), *commands]:
         child_env = dict(os.environ, GIT_OPTIONAL_LOCKS="0") if command[0] == "status" else None
         limit = 40 if target == "tree" and command[0] == "status" else 80
@@ -1250,15 +1294,22 @@ def review_prompt(run):
             ["git", "-C", str(snapshot_dir), *command], stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, env=child_env,
         ) as child:
-            if command[0] == "ls-files":
-                # Git lists untracked paths before cached paths in this command.
-                # Keep the tail so many untracked files cannot hide the tracked sample.
-                tail = deque(child.stdout, maxlen=limit - len(snapshot))
-                snapshot.extend(b"    " + line.removesuffix(b"\n") + b"\n" for line in tail)
-                continue
+            # Git lists untracked paths before cached paths. Preserve the tracked tail.
+            tail = deque(maxlen=limit - len(snapshot)) if command[0] == "ls-files" else None
             for line in child.stdout:
-                if len(snapshot) < limit:
+                total += 1
+                if tail is not None:
+                    tail.append(line)
+                elif len(snapshot) < limit:
                     snapshot.append(b"    " + line.removesuffix(b"\n") + b"\n")
+            if tail is not None:
+                omit_index = len(snapshot)
+                snapshot.extend(b"    " + line.removesuffix(b"\n") + b"\n" for line in tail)
+    if total > len(snapshot):
+        if len(snapshot) == 80:
+            snapshot.pop(omit_index)
+        snapshot.append(f"[snapshot truncated: showing {len(snapshot)} of {total} entries. "
+                        "Inspect remaining files and untracked file contents directly.]\n".encode())
     header = "# Code Review Target\n\n" + description + instructions + "\nCompact Git snapshot\n\n"
     return os.fsencode(header) + b"".join(snapshot) + precedence.encode("utf-8")
 
@@ -1280,14 +1331,8 @@ def make_prompt(run, attempt, protected=(), protected_tests=()):
     opts = run.options
     if opts.review_engine == "native-review":
         return None
-    has_discipline = not opts.no_budget_footer
-    has_clarity = _include_clarity_footer(opts)
-    needs_footer = has_discipline or protected or protected_tests or has_clarity
     if opts.spec:
-        path = Path(opts.spec)
-        if not (opts.review_engine or needs_footer):
-            return str(path)
-        body = path.read_bytes()
+        body = Path(opts.spec).read_bytes()
     else:
         body = os.fsencode((opts.prompt or DEFAULT_REVIEW) + "\n")
         if not opts.review_engine:
@@ -1303,19 +1348,23 @@ def make_prompt(run, attempt, protected=(), protected_tests=()):
             footer = f"\n## {heading}\n\n{warning}\n"
             footer += "".join(f"- {json.dumps(path, ensure_ascii=False)}\n" for path in paths)
             body += os.fsencode(footer)
-    if opts.max_cmds:
-        body += BUDGET_FOOTER.format(max_cmds=opts.max_cmds).encode("utf-8")
-    elif has_discipline:
-        body += DISCIPLINE_FOOTER.encode("utf-8")
-    if has_clarity:
+    if not opts.no_budget_footer:
+        footer = BUDGET_FOOTER.format(max_cmds=opts.max_cmds) if opts.max_cmds else DISCIPLINE_FOOTER
+        body += footer.encode("utf-8")
+    if opts.sandbox_desc == "danger-full-access":
+        rules = _FULL_ACCESS_SANDBOX_RULES
+    elif opts.web_search:
+        rules = _WEB_SEARCH_SANDBOX_RULES
+    else:
+        rules = _OFFLINE_SANDBOX_RULES
+    body += ("\n## Sandbox Rules\n" + rules).encode("utf-8")
+    if _include_clarity_footer(opts):
         body += OUTPUT_CLARITY_FOOTER.encode("utf-8")
     if opts.review_engine:
         path = attempt.file("review_prompt.md")
         body = review_prompt(run) + body
-    elif needs_footer:
-        path = attempt.file("effective_prompt.md")
     else:
-        return str(attempt.file("prompt.txt"))
+        path = attempt.file("effective_prompt.md")
     path.write_bytes(body)
     return str(path)
 
@@ -1330,7 +1379,7 @@ def codex_command(run, attempt, target):
     if opts.review_engine == "native-review":
         command += ["-C", str(target), *profile, "review"]
     elif opts.mode == "resume":
-        command += ["-C", str(target), "-s", opts.sandbox, *profile, "resume"]
+        command += ["-C", str(target), "-s", opts.sandbox_desc, *profile, "resume"]
     else:
         command += ["-s", opts.sandbox_desc, "-C", str(target)]
         if not run.is_git:
@@ -1354,7 +1403,7 @@ def codex_command(run, attempt, target):
     if opts.mode != "resume" and opts.review_engine != "native-review":
         command += profile
 
-    configs = []
+    configs = ['approval_policy="never"']
     if opts.no_mcp and not opts.ignore_user_config:
         configs.append("mcp_servers={}")
     if run.effort != "inherit":
@@ -1363,12 +1412,14 @@ def codex_command(run, attempt, target):
         configs.append(f'model_reasoning_summary="{run.reasoning_summary}"')
     if run.speed in ("fast", "ultrafast") or (run.speed_explicit and run.speed == "default"):
         configs.append(f'service_tier="{run.speed}"')
-    if opts.mode == "resume" and opts.sandbox == "workspace-write" and opts.add_dir:
+    if opts.mode == "resume" and opts.sandbox_desc == "workspace-write" and opts.add_dir:
         roots = list(dict.fromkeys([str(target), *opts.add_dir]))
         toml_roots = json.dumps(roots, ensure_ascii=False).replace("\x7f", "\\u007f")
         configs.append(f"sandbox_workspace_write.writable_roots={toml_roots}")
     if not opts.web_search:
-        configs.extend(('web_search="disabled"', "features.apps=false"))
+        configs.append('web_search="disabled"')
+    if opts.ignore_user_config and not any(re.match(r"\s*features\.apps\s*=", value) for value in opts.config):
+        configs.append("features.apps=false")
     if run.verbosity != "inherit":
         configs.append(f'model_verbosity="{run.verbosity}"')
     if run.model_provider == HTTPS_PROXY_MODEL_PROVIDER:
@@ -1382,8 +1433,15 @@ def codex_command(run, attempt, target):
     for config in [*configs, *opts.config]:
         command += ["-c", config]
     if opts.mode == "implement":
-        for directory in opts.add_dir:
-            command += ["--add-dir", directory]
+        add_dirs = map(Path, opts.add_dir)
+        if target != run.target:
+            # The worker cwd has the same repository-relative suffix as the caller's.
+            worker_root = target
+            for _ in Path(run.host.cwd_rel).parts:
+                worker_root = worker_root.parent
+            add_dirs = (verify.translate_worktree_dir(path, run.host.repo, worker_root) for path in add_dirs)
+        for directory in add_dirs:
+            command += ["--add-dir", str(directory)]
     if opts.schema:
         command += ["--output-schema", opts.schema]
     for image in opts.image:
@@ -1461,13 +1519,21 @@ class ProofOfWork:
             worktrees_parent=self.parent, cwd_rel=self.host.cwd_rel, timeout_s=plan.verify_timeout_s,
             policy_source=plan.verify_source, isolate_home=plan.isolate_home,
             test_snapshot_tree=self.tdd.get("test_snapshot_tree") if self.tdd else None,
+            allow_skips=self.run.options.tdd_allow_skips,
+        )
+
+    def _snapshot(self):
+        plan = self.host.plan
+        return non_git.snapshot_workspace(
+            self.run.target, self.run.out.resolve(), protected_patterns=plan.protected_paths,
+            allowed_paths=plan.contract_allowed or plan.extra_allowed,
         )
 
     def prepare(self, *, on_phase=None):
         opts, host = self.run.options, self.host
         protected = host.plan.protected_paths
         if host.base_oid is None:
-            self.before = non_git.snapshot(self.run.target, self.run.out.resolve())
+            self.before = self._snapshot()
             return self.run.target, protected, ()
 
         self.parent = Path(tempfile.mkdtemp(prefix="codex_orch_worktrees_", dir="/tmp"))
@@ -1486,10 +1552,7 @@ class ProofOfWork:
                 on_phase("tdd_red")
             self.red = self.verify_tree(base_oid=anchor, patches=[], tree=tree, artifact="verification-red.json")
             code = self.red.get("exit_code")
-            self.red["outcome"] = verify.analyze_test_outcome(
-                code if type(code) is int else 0, self.red.get("stdout_tail", ""), self.red.get("stderr_tail", ""),
-            )
-            self.tdd["red_ok"] = (self.red["outcome"]["red_valid"] and type(code) is int
+            self.tdd["red_ok"] = (self.red.get("outcome", {}).get("red_valid", False) and type(code) is int
                                   and 0 < code < 126 and not self.red.get("timed_out")
                                   and self.red.get("reconstructed_tree_oid") == tree)
             if not self.tdd["red_ok"]:
@@ -1499,11 +1562,11 @@ class ProofOfWork:
             git_checked(host.repo, "worktree", "add", "--detach", str(worker), anchor)
             self.worker = worker
             self.metadata["worktree_dir"] = str(worker)
-            return worker / host.cwd_rel, protected, protected_tests
+            return verify.translate_worktree_dir(self.run.target, host.repo, worker), protected, protected_tests
         return self.run.target, protected, protected_tests
 
     def finish(self, *, worker_succeeded=True):
-        host, opts = self.host, self.run.options
+        host = self.host
         plan = host.plan
         root = self.worker or host.repo
         base = host.base_oid
@@ -1512,7 +1575,7 @@ class ProofOfWork:
         primary_patch = "implementation.patch" if self.tdd is not None else "changes.patch"
         if base is None:
             export = non_git.write_diff(
-                self.before, non_git.snapshot(root, self.run.out.resolve()),
+                self.before, self._snapshot(),
                 self.attempt.file("non_git_diff.json"), self.attempt.file(primary_patch),
             )
             expected = export["snapshot_digest"]
@@ -1554,7 +1617,7 @@ class ProofOfWork:
                 raise RuntimeError("the combined patch did not reconstruct the implementation tree")
             self.tdd["patch_file"] = export["patch_file"]
             self.metadata["patch"] = export
-        if not plan.verify_argv:
+        if not worker_succeeded or not plan.verify_argv:
             return "ok", 0
 
         artifact = "verification-green.json" if self.tdd is not None else "verification.json"
@@ -1563,10 +1626,6 @@ class ProofOfWork:
         valid = bool(result["ok"] and not result.get("timed_out") and result["reconstructed_tree_oid"] == expected)
         if self.tdd is not None:
             self.green = result
-            self.green["outcome"] = verify.analyze_test_outcome(
-                result.get("exit_code", 1), result.get("stdout_tail", ""), result.get("stderr_tail", ""),
-                allow_skips=opts.tdd_allow_skips,
-            )
             self.tdd["green_ok"] = valid and self.green["outcome"]["green_valid"]
             valid = self.tdd["green_ok"]
         else:
@@ -1575,18 +1634,19 @@ class ProofOfWork:
 
     def close(self, status, error=None):
         if self.worker is not None and status == "ok" and not self.run.options.keep_worktree:
-            try:
-                git_checked(self.host.repo, "worktree", "remove", "--force", str(self.worker))
-                git_checked(self.host.repo, "worktree", "prune")
-            except (OSError, RuntimeError) as exc:
-                status, error = "verification_failed", str(exc)
+            for args in (("remove", "--force", str(self.worker)), ("prune",)):
+                try:
+                    git_checked(self.host.repo, "worktree", *args)
+                except (OSError, RuntimeError) as exc:
+                    self.metadata["cleanup_warning"] = env.redact_secrets(str(exc))
+                    break
         if self.parent is not None:
             try:
                 self.parent.rmdir()
             except OSError:
                 pass  # A preserved worker or verifier worktree still owns this directory.
         if self.worker is not None:
-            self.metadata["worktree_preserved"] = self.worker.is_dir()
+            self.metadata["worktree_preserved"] = self.worker.exists()
             self.metadata["worktree_repo"] = str(self.host.repo)
         if self.tdd is not None:
             self.verification = {"ok": status == "ok", "red": self.red, "green": self.green,
@@ -1617,7 +1677,9 @@ def event_telemetry(events_path):
     }
     tokens = dict.fromkeys((*token_fields, "uncached_input"))
     usage_reported = False
-    event_errors, seen_errors = [], set()
+    cache_complete = True
+    terminal_turn_failed = False
+    event_errors = {}
     modified_files, in_flight = {}, {}
     failed_commands = deque(maxlen=5)
     last_agent_messages = deque(maxlen=3)
@@ -1657,9 +1719,7 @@ def event_telemetry(events_path):
                     in_flight.pop(item_id, None)
                 if item_type == "command_execution":
                     commands += 1
-                    output = item.get("aggregated_output")
-                    if not isinstance(output, str):
-                        output = ""
+                    output = live_events.command_output(item)
                     cmd_output_bytes += len(output.encode("utf-8", errors="replace"))
                     exit_code = item.get("exit_code")
                     if exit_code is not None and exit_code != 0:
@@ -1675,10 +1735,19 @@ def event_telemetry(events_path):
                             modified_files[change["path"]] = None
                 elif item_type == "agent_message" and isinstance(item.get("text"), str):
                     last_agent_messages.append(item["text"][:400])
-            elif etype == "turn.completed" and isinstance(obj.get("usage"), dict):
+            elif etype == "turn.completed":
+                terminal_turn_failed = False
+                if not isinstance(obj.get("usage"), dict):
+                    continue
                 usage = live_events.project_usage(obj["usage"])
                 if any(value is None and obj["usage"].get(key) is not None for key, value in usage.items()):
                     malformed += 1
+                if obj["usage"].get("input_tokens") is not None:
+                    uncached = _uncached_input(usage["input_tokens"], usage["cached_input_tokens"])
+                    if uncached is None:
+                        cache_complete = False
+                    elif cache_complete:
+                        tokens["uncached_input"] = (tokens["uncached_input"] or 0) + uncached
                 for key, source in token_fields.items():
                     value = usage[source]
                     if value is not None:
@@ -1686,19 +1755,23 @@ def event_telemetry(events_path):
                         tokens[key] = (tokens[key] or 0) + value
             elif etype in ("error", "turn.failed"):
                 error = obj.get("message") if etype == "error" else obj.get("error")
-                if etype == "turn.failed" and isinstance(error, dict):
-                    error = error.get("message")
-                if isinstance(error, str) and error and error not in seen_errors:
-                    seen_errors.add(error)
-                    event_errors.append(f"{etype}: {env.redact_secrets(error)}")
+                if etype == "turn.failed":
+                    terminal_turn_failed = True
+                    if isinstance(error, dict):
+                        error = error.get("message")
+                if isinstance(error, str) and error.strip():
+                    event_errors.pop(error, None)
+                    redacted = env.redact_secrets(error)
+                    event_errors[error] = f"{etype}: {redacted}"
 
-    tokens["uncached_input"] = _uncached_input(tokens["input"], tokens["cached"])
+    if not cache_complete:
+        tokens["uncached_input"] = None
     telemetry = {"thread_id": thread_id or "unknown", "commands": commands, "malformed_event_lines": malformed,
                  "cmd_output_kb": round(cmd_output_bytes / 1024.0, 2), "tokens": tokens,
-                 "usage_reported": usage_reported}
+                 "usage_reported": usage_reported, "terminal_turn_failed": terminal_turn_failed}
     progress = {"modified_files": list(modified_files), "last_agent_messages": list(last_agent_messages),
                 "failed_commands": list(failed_commands), "in_flight_commands": list(in_flight.values())[:5]}
-    return thread_id, telemetry, progress, event_errors
+    return thread_id, telemetry, progress, list(event_errors.values())
 
 
 def codex_result(meta, structured_error):
@@ -1710,6 +1783,8 @@ def codex_result(meta, structured_error):
         return "timeout", 124
     if meta["codex_exit_code"]:
         return ("paused_quota" if meta["paused_quota"] else "error"), meta["codex_exit_code"]
+    if meta.get("terminal_turn_failed"):
+        return "error", 1
     if structured_error:
         return "schema_error", 3
     return "ok", 0
@@ -1768,6 +1843,8 @@ def describe_failure(summary):
         return f"Codex could not be launched (wrapper exit code {code}). Inspect summary.json."
     if status == "error" and summary.get("failure_category") == "nonzero_exit":
         return f"Codex exited with code {summary['codex_exit_code']}. Inspect stderr.log and events.jsonl."
+    if status == "error" and summary.get("terminal_turn_failed"):
+        return "Codex reported turn.failed before exiting with code 0. Inspect events.jsonl."
     return f"Run failed with wrapper exit code {code}. Inspect summary.json."
 
 
@@ -1789,7 +1866,22 @@ def _print_failure_excerpt(text, artifact, *, from_end=False):
     print(f"Full diagnostics: {artifact}")
 
 
-def announce(summary, failure_line, preview, schema_error, event_errors, stderr_tail):
+def _error_excerpt(event_errors, stderr_tail):
+    if event_errors:
+        text = env.redact_secrets(event_errors[-1])
+    else:
+        text = env.redact_secrets("".join(stderr_tail))
+        lines = [line for line in text.splitlines() if line.strip()]
+        text = next((line for line in reversed(lines) if re.search(r"error|failed|fatal|exception|panic", line, re.I)),
+                    lines[-1] if lines else "")
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    line = "error_excerpt: " + "".join(char for char in text if char.isprintable())
+    return compact_stdout.utf8_truncate(line, 299) + "\n"
+
+
+def announce(summary, diagnostics, preview, schema_error, event_errors, stderr_tail):
     def print_field(key):
         value = summary[key]
         print(f"{key}: {json.dumps(value) if isinstance(value, bool) else value}")
@@ -1798,8 +1890,8 @@ def announce(summary, failure_line, preview, schema_error, event_errors, stderr_
                 "verbosity", "no_mcp",
                 "ignore_user_config", "ignore_rules", "structured", "web_search"):
         print_field(key)
-    if failure_line:
-        print(failure_line, end="")
+    if diagnostics:
+        print(diagnostics, end="")
     if summary["review_engine"]:
         print_field("review_engine")
     if summary["structured_valid"] is not None:
@@ -1807,6 +1899,9 @@ def announce(summary, failure_line, preview, schema_error, event_errors, stderr_
         if schema_error:
             flag = "--structured" if summary["structured"] else "--schema"
             print(f"warning: {flag} output in last_message.md {env.redact_secrets(schema_error)}", file=sys.stderr)
+    incomplete = summary.get("model_verdict") in ("blocked", "needs_review")
+    if summary["mode"] == "implement" and incomplete:
+        print(f"warning: implementation is incomplete (model_verdict: {summary['model_verdict']}).", file=sys.stderr)
     for key in ("duration_s", "commands", "cmd_output_kb", "budget_exceeded", "stdout_truncated"):
         print_field(key)
     tokens = summary["tokens"] if summary.get("usage_reported") is not False else {}
@@ -1824,18 +1919,24 @@ def announce(summary, failure_line, preview, schema_error, event_errors, stderr_
               "retry with default --no-mcp or --ignore-user-config")
     if summary.get("resume_bloat_warning") is True:
         print(f"tip: resume bloat warning ({', '.join(summary['resume_bloat_reasons'])}); "
-              "prefer a fresh implement/consult run")
+              "token counts reflect cumulative billed usage. Consider a fresh implement/consult run.")
     patch = summary.get("patch")
     if isinstance(patch, dict):
-        paths = patch.get("changed_files", [])
-        suffix = f" (+{len(paths) - 10} more)" if len(paths) > 10 else ""
-        print(f"host_changed_files: {len(paths)} {json.dumps(paths[:10])}{suffix}")
-        print(f"patch_file: {patch.get('patch_file')}")
-        print(f"patch_bytes: {patch.get('patch_bytes')}")
+        paths = patch.get("changed_files")
+        if isinstance(paths, list):
+            suffix = f" (+{len(paths) - 10} more)" if len(paths) > 10 else ""
+            print(f"host_changed_files: {len(paths)} {json.dumps(paths[:10])}{suffix}")
+        else:
+            reason = patch.get("reason") or patch.get("capture_status") or "capture unavailable"
+            print(f"host_changed_files: unknown ({env.redact_secrets(reason)})")
+        for key in ("patch_file", "patch_bytes"):
+            if key in patch:
+                print(f"{key}: {patch[key]}")
     if summary.get("worktree_preserved") and summary.get("worktree_dir"):
         print_field("worktree_dir")
         patch_file = patch.get("patch_file") if isinstance(patch, dict) else None
-        if patch_file:
+        if (patch_file and patch.get("patch_bytes") and summary["status"] == "ok" and summary["exit_code"] == 0
+                and not incomplete and summary.get("verification", {}).get("ok", True)):
             print(f"Apply the patch with {shlex.join(['git', '-C', summary['worktree_repo'], 'apply', patch_file])}")
     verification = summary.get("verification")
     if isinstance(verification, dict):
@@ -1890,10 +1991,10 @@ def announce(summary, failure_line, preview, schema_error, event_errors, stderr_
 
 
 def summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error, *,
-              tracker, observation_patch=None):
+              tracker, event_data, observation_patch=None, instance=None):
     opts = run.options
     status, exit_code = result
-    thread_id, telemetry, progress, event_errors = event_telemetry(attempt.file("events.jsonl"))
+    thread_id, telemetry, progress, event_errors = event_data
     if thread_id:
         attempt.file("thread_id.txt").write_text(thread_id + "\n", encoding="utf-8", errors="backslashreplace")
     stderr_errors = 0
@@ -1918,6 +2019,7 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
         "fast": run.speed in ("fast", "ultrafast"), "fast_preset": opts.fast,
         "no_mcp": opts.no_mcp, "ignore_user_config": opts.ignore_user_config,
         "ignore_rules": opts.rules_choice != "--use-rules",
+        "schema_mode": run.schema_mode,
         "structured": opts.structured, "structured_valid": structured_valid, "schema_file": opts.schema or "",
         "web_search": opts.web_search, "images": opts.image, "ephemeral": opts.ephemeral,
         "worktree": opts.worktree or bool(run.host and run.host.isolated),
@@ -1933,6 +2035,14 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
         "attempt_artifacts": {key: str(attempt.file(name)) for key, name in ARTIFACT_NAMES.items()
                               if key == "summary_json" or attempt.file(name).is_file()},
     }
+    if structured_valid and isinstance(instance, dict):
+        verdict = instance.get("verdict")
+        if isinstance(verdict, str) and verdict.strip():
+            summary["model_verdict"] = verdict
+    root = run.host.repo if run.host else run.target
+    external = [path for path in opts.add_dir if not Path(path).is_relative_to(root)]
+    if external:
+        summary["external_add_dirs"] = external
     if opts.mode == "resume":
         summary["resume_bloat_warning"] = bool(run.bloat_reasons)
         if run.bloat_reasons:
@@ -1949,12 +2059,19 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
     if status != "ok":
         summary["partial_progress"] = progress
         summary["failure_summary"] = describe_failure(summary)
-    failure_line = compact_stdout.format_failure_line(summary)
+    diagnostics = compact_stdout.format_failure_line(summary)
+    if diagnostics:
+        diagnostics += _error_excerpt(event_errors, stderr_tail)
+    verdict = summary.get("model_verdict")
+    if verdict and (opts.stdout_mode != "facts" or compact_stdout.is_identifier(verdict)):
+        value = json.dumps(env.redact_secrets(verdict), ensure_ascii=False)[1:-1]
+        budget = 2048 - len(diagnostics.encode("utf-8"))
+        diagnostics += compact_stdout.utf8_truncate(f"model_verdict: {value}", budget - 1) + "\n"
     preview, truncated = "", False
     if last_message:
         preview, truncated = compact_stdout.format_last_message_preview(
             last_message, mode=opts.stdout_mode, threshold_bytes=4096,
-            max_preview_bytes=2048 - len(failure_line.encode("utf-8")),
+            max_preview_bytes=2048 - len(diagnostics.encode("utf-8")),
             last_message_path=aliases["last_message"], summary_path=aliases["summary_json"],
         )
     summary["stdout_truncated"] = truncated
@@ -1963,7 +2080,7 @@ def summarize(run, attempt, result, meta, proof, last_message, structured_valid,
     if durable_attempt is not None:
         _mirror_monitor_artifacts(attempt, durable_attempt)
         tracker.attach_durable(durable_attempt)
-    announce(summary, failure_line, preview, structured_error, event_errors, stderr_tail)
+    announce(summary, diagnostics, preview, structured_error, event_errors, stderr_tail)
     return exit_code
 
 
@@ -2032,9 +2149,9 @@ def run_attempt(run, attempt, tracker, pending_signal):
             error = str(exc)
 
     obs_repo = pre_tree = exclude_rel = observation_patch = None
-    if proof is None and run.is_git and (
-        opts.mode == "implement" or (opts.mode == "resume" and opts.sandbox_desc == "workspace-write")
-    ):
+    parent_custody = opts.mode == "implement" and os.environ.get("CODEX_ORCH_PARENT_CUSTODY") == "1"
+    if (proof is None and run.is_git and not parent_custody
+            and opts.sandbox_desc in ("workspace-write", "danger-full-access")):
         try:
             if pending_signal():
                 observation_patch = _skipped_observation("cancelled")
@@ -2054,27 +2171,33 @@ def run_attempt(run, attempt, tracker, pending_signal):
             observation_patch = _skipped_observation(_bounded_reason(exc))
 
     last_message = b""
-    structured_valid = structured_error = None
+    structured_valid = structured_error = instance = None
     if result[1] == 0 and not pending_signal():
         tracker.transition("running", execution_dir=target)
         try:
             meta = supervise(run, attempt, target, protected, protected_tests, on_child_started=tracker.set_codex_process)
         finally:
             tracker.clear_codex_process()
+    event_data = event_telemetry(attempt.file("events.jsonl"))
+    meta["terminal_turn_failed"] = event_data[1]["terminal_turn_failed"]
+    if meta["codex_exit_code"] is not None:
         last_path = attempt.file("last_message.md")
         last_message = last_path.read_bytes() if last_path.is_file() else b""
-        if (opts.schema and meta["codex_exit_code"] == 0 and not pending_signal()
+        if (opts.schema and meta["codex_exit_code"] == 0 and not meta["terminal_turn_failed"] and not pending_signal()
                 and not any(meta[key] for key in ("cancelled", "timed_out", "stall_timed_out", "paused_quota"))):
             tracker.transition("validating")
-            structured_valid, structured_error, _ = schema_check.validate_last_message(last_message, opts.schema)
+            structured_valid, structured_error, instance = schema_check.validate_last_message(last_message, opts.schema)
         result = codex_result(meta, structured_valid is False)
-        if proof is not None and not pending_signal() and (result[1] == 0 or proof.before is not None):
+        schema_error = result == ("schema_error", 3)
+        terminal_error = meta["codex_exit_code"] == 0 and meta["terminal_turn_failed"] and result == ("error", 1)
+        if proof is not None and not pending_signal() and (
+                result[1] == 0 or schema_error or terminal_error or proof.before is not None):
             tracker.transition("verifying")
             try:
                 proof_result = proof.finish(worker_succeeded=result[1] == 0)
-                if result[1] == 0:
+                if result[1] == 0 or (schema_error and proof_result[1] == 5):
                     result = proof_result
-            except (OSError, ValueError, RuntimeError, TypeError, KeyError) as exc:
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.CalledProcessError) as exc:
                 if result[1] == 0:
                     result = "verification_failed", 6
                 error = str(exc)
@@ -2101,7 +2224,7 @@ def run_attempt(run, attempt, tracker, pending_signal):
             result = status, 6
     write_json(attempt.file("supervisor_meta.json"), meta)
     return summarize(run, attempt, result, meta, proof, last_message, structured_valid, structured_error,
-                     tracker=tracker, observation_patch=observation_patch)
+                     tracker=tracker, event_data=event_data, observation_patch=observation_patch, instance=instance)
 
 
 def main(argv=None):

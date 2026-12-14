@@ -11,7 +11,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from .verify import _atomic_write
+from .verify import _atomic_write, match_repo_glob
 
 _IGNORED_NAMES = {".git", ".pytest_cache", "__pycache__"}
 _IGNORED_PATTERNS = ("*.pt", "*.safetensors", "*.npy")
@@ -33,19 +33,29 @@ class FileSnapshot:
         return "100755" if self.executable else "100644"
 
 
-def _workspace_files(root: Path, out_dir: Path):
-    def included(path):
-        return (path != out_dir and path.name not in _IGNORED_NAMES
-                and not any(fnmatch.fnmatchcase(path.name, p) for p in _IGNORED_PATTERNS))
+def _ignored(name):
+    return name in _IGNORED_NAMES or any(fnmatch.fnmatchcase(name, p) for p in _IGNORED_PATTERNS)
 
+
+def _workspace_files(root: Path, out_dir: Path, protected_patterns=(), exact_protected_paths=(), allowed_paths=()):
     def fail(error):
         raise error
 
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
         parent = Path(directory)
-        dirs[:] = sorted(name for name in dirs if included(parent / name))
-        yield from (parent / name for name in dirs if (parent / name).is_symlink())
-        yield from (parent / name for name in sorted(files) if included(parent / name))
+        # A protected glob may match below an otherwise ignored directory.
+        dirs[:] = sorted(name for name in dirs if parent / name != out_dir and (
+            allowed_paths or protected_patterns or exact_protected_paths or not _ignored(name)
+        ))
+        links = [name for name in dirs if (parent / name).is_symlink()]
+        for name in (*links, *sorted(files)):
+            path = parent / name
+            relative = path.relative_to(root)
+            if not allowed_paths and any(_ignored(part) for part in relative.parts):
+                key = relative.as_posix()
+                if key not in exact_protected_paths and not any(match_repo_glob(key, p) for p in protected_patterns):
+                    continue
+            yield path
 
 
 def inventory(root: Path, out_dir: Path, limit: int = 30) -> str:
@@ -53,9 +63,11 @@ def inventory(root: Path, out_dir: Path, limit: int = 30) -> str:
     return f"{len(paths)} files. First {min(limit, len(paths))} paths: {json.dumps(paths[:limit])}"
 
 
-def snapshot(root: Path, out_dir: Path) -> dict[str, FileSnapshot]:
+def snapshot_workspace(
+    root: Path, out_dir: Path, *, protected_patterns=(), exact_protected_paths=(), allowed_paths=(),
+) -> dict[str, FileSnapshot]:
     result = {}
-    for path in _workspace_files(root, out_dir):
+    for path in _workspace_files(root, out_dir, protected_patterns, exact_protected_paths, allowed_paths):
         mode = path.lstat().st_mode
         if stat.S_ISLNK(mode):
             target = os.fsencode(os.readlink(path))
@@ -66,17 +78,19 @@ def snapshot(root: Path, out_dir: Path) -> dict[str, FileSnapshot]:
             content = bytearray()
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as stream:
-                mode = os.fstat(stream.fileno()).st_mode
+                info = os.fstat(stream.fileno())
+                mode = info.st_mode
                 if not stat.S_ISREG(mode):
                     raise OSError(f"File type changed while taking snapshot: {path}")
                 executable = bool(mode & stat.S_IXUSR)
+                capture_text = info.st_size <= _TEXT_LIMIT and not _ignored(path.name)
                 while chunk := stream.read(128 * 1024):
                     digest.update(chunk)
                     size += len(chunk)
-                    if size <= _TEXT_LIMIT:
+                    if capture_text and size <= _TEXT_LIMIT:
                         content.extend(chunk)
             value = None
-            if size <= _TEXT_LIMIT and b"\0" not in content:
+            if capture_text and len(content) == size and b"\0" not in content:
                 try:
                     value = content.decode("utf-8")
                 except UnicodeDecodeError:
@@ -86,6 +100,9 @@ def snapshot(root: Path, out_dir: Path) -> dict[str, FileSnapshot]:
             continue
         result[path.relative_to(root).as_posix()] = entry
     return result
+
+
+snapshot = snapshot_workspace
 
 
 def _file_label(prefix: str, path: str) -> str:

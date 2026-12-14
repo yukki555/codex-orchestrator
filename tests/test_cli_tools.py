@@ -169,14 +169,14 @@ class AnalyticsCliTests(TempDirTestCase):
         report = self._run()
         self.assertEqual(report["total_attempts"], 4)
         self.assertEqual(report["skipped_files"], 2)
-        self.assert_fields(report["overall"], duration_samples=2, avg_duration_s=1.611, uncached_input_samples=2,
-                                              avg_uncached_input_tokens=2.5)
+        self.assert_fields(report["overall"], duration_samples=2, avg_duration_s=1.611, uncached_input_samples=1,
+                                              avg_uncached_input_tokens=5)
         group, = report["groups"]
         self.assertEqual((group["mode"], group["model"], group["effort"]), ("unknown",) * 3)
 
     def test_verification_tdd_and_completion_use_separate_denominators(self):
         resume = {"mode": "resume", "model": "m", "effort": "high"}
-        self._write(self.runs / "unchecked", {"status": "ok", "mode": "implement"})
+        self._write(self.runs / "unchecked", {"status": "ok", "mode": "implement", "model_verdict": "blocked"})
         self._write(self.runs / "verified", {**resume, "status": "ok", "verification": {"ok": True}})
         self._write(self.runs / "green", {**resume, "status": "ok", "verification": {"green": {"ok": True}}})
         self._write(self.runs / "failed", {**resume, "status": "failed", "verification": {"ok": False},
@@ -188,6 +188,8 @@ class AnalyticsCliTests(TempDirTestCase):
         self.assertEqual(report["routing_basis"], "recorded_request")
         self.assertEqual([group["mode"] for group in report["groups"]], ["resume", "implement"])
         self.assertEqual(report["overall"]["completion_rate"], 4 / 5)
+        self.assertEqual(report["overall"]["blocked_verdicts"], 1)
+        self.assertEqual([group["blocked_verdicts"] for group in report["groups"]], [0, 1])
         for metrics in (report["overall"], report["groups"][0]):
             self.assert_fields(metrics, resumes=4, verified_attempts=3, verified_passed=2)
             self.assertEqual(metrics["verification_pass_rate"], 2 / 3)
@@ -241,7 +243,8 @@ class AnalyticsCliTests(TempDirTestCase):
     def test_uncached_usage_falls_back_to_valid_input_and_cache_counts(self):
         for record, expected in (
             ({"tokens": {"uncached_input": None, "input": 9, "cached": 2}}, 7),
-            ({"usage_reported": True, "tokens": {"uncached_input": None, "input": 5, "cached": 1}}, 4),
+            ({"usage_reported": True, "tokens": {"uncached_input": None, "input": 5, "cached": 1}}, None),
+            ({"usage_reported": True, "tokens": {"input": 5, "cached": 1}}, 4),
             ({"tokens": {"uncached_input": -7, "input": 9, "cached": 3}}, 6),
             ({"tokens": {"uncached_input": False, "input": 9, "cached": 4}}, 5),
             ({"tokens": {"uncached_input": -7}}, None),
@@ -472,8 +475,9 @@ class DoctorCliTests(TempDirTestCase):
             {"slug": slug, "supported_reasoning_levels": all_levels if i % 2 else
              [{"effort": level} for level in all_levels]} for i, slug in enumerate(slugs)
         ]}), encoding="utf-8")
+        routed = config["defaults"]["model_by_mode"]["implement"]
         stale = self.temp / "stale.json"
-        stale.write_text(json.dumps({"models": [{"slug": slugs[0], "supported_reasoning_levels": ["low"]}]}),
+        stale.write_text(json.dumps({"models": [{"slug": routed, "supported_reasoning_levels": ["low"]}]}),
                          encoding="utf-8")
         malformed = self.temp / "malformed.json"
         malformed.write_text("{", encoding="utf-8")
@@ -491,6 +495,6 @@ class DoctorCliTests(TempDirTestCase):
                 if path == matching:
                     self.assert_fields(check, matched_models=slugs, missing_models=[], missing_efforts=[])
                 elif path == stale:
-                    self.assertEqual(check["matched_models"], slugs[:1])
-                    self.assertEqual(check["missing_models"], slugs[1:])
-                    self.assertIn({"model": slugs[0], "effort": "high"}, check["missing_efforts"])
+                    self.assertEqual(check["matched_models"], [routed])
+                    self.assertEqual(check["missing_models"], [slug for slug in slugs if slug != routed])
+                    self.assertIn({"model": routed, "effort": "high"}, check["missing_efforts"])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -15,7 +16,7 @@ _GUARD = "codex-command-guard"
 _TOOLS = {"run_command", "bash", "run_shell_command"}
 _ALLOW = {"decision": "allow"}
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-_MOUNT = re.compile(r"(?:cpfs|data|oss[\w-]*\*?)", re.ASCII)
+_MOUNT = re.compile(r"(?:cpfs|data|oss)[^/]*")
 _WRAPPER_FLAGS = {
     "env": {"-i", "--ignore-environment"},
     "nice": set(),
@@ -142,10 +143,11 @@ def _unwrap(words: list[str]) -> tuple[str, list[str]]:
 
 
 def _mount_target(word: str) -> str:
-    path = PurePosixPath(word)
-    if (not path.is_absolute() or any(char in word for char in "$`{}")
-            or not 3 <= len(path.parts) <= 4 or path.parts[:2] != ("/", "mnt")
-            or ".." in path.parts or not _MOUNT.fullmatch(path.parts[2])):
+    if not word.startswith("/") or any(char in word for char in "$`{}"):
+        return ""
+    # normpath preserves exactly two leading slashes on POSIX.
+    path = PurePosixPath(posixpath.normpath("/" + word.lstrip("/")))
+    if len(path.parts) < 3 or path.parts[1] != "mnt" or not _MOUNT.fullmatch(path.parts[2]):
         return ""
     return path.parts[2]
 
@@ -171,31 +173,40 @@ def _rm_targets(args: list[str]) -> list[str]:
     return operands if recursive else []
 
 
-def _du_targets(args: list[str]) -> list[str]:
+def _du_targets(args: list[str]) -> tuple[list[str], bool]:
     operands = []
     options = True
+    summarize = False
+    depth = None
     words = iter(args)
     for word in words:
         if options and word == "--":
             options = False
         elif options and word.startswith("--"):
-            option, separator, _ = word[2:].partition("=")
+            option, separator, value = word[2:].partition("=")
             if option in {"help", "version", "files0-from"}:
-                return []
+                return [], False
             if option in _DU_VALUE_OPTIONS and not separator:
-                next(words, None)
+                value = next(words, "")
+            if word == "--summarize":
+                summarize = True
+            elif option == "max-depth":
+                depth = value
         elif options and word.startswith("-"):
             for index, flag in enumerate(word[1:], start=1):
-                if flag in _DU_VALUE_OPTIONS:
-                    if index == len(word) - 1:
-                        next(words, None)
+                if flag == "s":
+                    summarize = True
+                elif flag in _DU_VALUE_OPTIONS:
+                    value = word[index + 1:] or next(words, "")
+                    if flag == "d":
+                        depth = value
                     break
         else:
             operands.append(word)
-    return operands
+    return operands, summarize if depth is None else depth in ("0", "1")
 
 
-def _find_targets(args: list[str]) -> list[str]:
+def _find_targets(args: list[str]) -> tuple[list[str], bool]:
     targets = []
     for index, word in enumerate(args):
         if not targets and word in ("-H", "-L", "-P", "--"):
@@ -204,9 +215,9 @@ def _find_targets(args: list[str]) -> list[str]:
             break
         targets.append(word)
     else:
-        return targets
+        return targets, False
 
-    bounded = False
+    depth = ""
     expression = iter(args[index:])
     for word in expression:
         if word in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -215,8 +226,9 @@ def _find_targets(args: list[str]) -> list[str]:
                     break
         elif word == "-maxdepth":
             depth = next(expression, "")
-            bounded = bool(re.fullmatch(r"(?:0+|0*[123])", depth))
-    return [] if bounded else targets
+    if re.fullmatch(r"0+", depth):
+        return [], True
+    return targets, bool(re.fullmatch(r"0*[123]", depth))
 
 
 def _disabled(environ) -> bool:
@@ -241,11 +253,19 @@ def evaluate_command_guard(payload: object, *, environ=None) -> dict[str, str]:
         for segment in segments:
             program, operands = _unwrap(segment)
             if program == "rm" and any(_mount_target(arg).startswith("oss") for arg in _rm_targets(operands)):
-                return {"decision": "deny", "reason": "Recursive removal at an OSS mount or bucket top level is unsafe. Use storage-audit purge-verified."}
+                return {"decision": "deny", "reason": "Recursive removal on an OSS mount is unsafe. Use storage-audit purge-verified."}
             if program in {"find", "du"}:
-                targets = _find_targets(operands) if program == "find" else _du_targets(operands)
-                if any(map(_mount_target, targets)):
-                    return {"decision": "deny", "reason": "Unbounded traversal at a shared storage mount or top-level child is unsafe. Use storage-audit quick <DIR> --depth 2 --top 20."}
+                targets, bounded = _find_targets(operands) if program == "find" else _du_targets(operands)
+                for target in targets:
+                    mount = _mount_target(target)
+                    if not mount:
+                        continue
+                    # du depth limits reporting only. Even a summary scans the full operand.
+                    wide_du = program == "du" and (
+                        posixpath.normpath(target).lstrip("/") == f"mnt/{mount}" or any(char in target for char in "*?[")
+                    )
+                    if not bounded or mount.startswith("oss") or wide_du:
+                        return {"decision": "deny", "reason": "Unbounded shared traversal or recursive OSS traversal is unsafe. Use storage-audit quick <DIR> --depth 2 --top 20."}
     except MalformedToolPayload:
         return guard_payload_error(_GUARD, environ=source)
     except Exception:

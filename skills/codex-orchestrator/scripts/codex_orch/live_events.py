@@ -12,48 +12,9 @@ from dataclasses import dataclass, field
 from threading import Lock
 
 from . import env, live_state
+from .env import _REDACTED, _SENSITIVE_KEY
 from .live_state import reject_json_constant, utc_timestamp
 
-_REDACTED = "[REDACTED]"
-# Match shell word fragments, including adjacent quoted segments and escaped whitespace.
-_WORD = r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"| '[^'\r\n]*' | \\[^\r\n] | [^\s"'\\;&|<>])+"""
-_VALUE = rf"""(?:{_WORD}(?:"[^\r\n]*|'[^\r\n]*)?|"[^\r\n]*|'[^\r\n]*)"""
-_ARG_SPACE = r"(?:[ \t]|\\\r?\n)"
-_ARG_SEPARATOR = rf"(?:{_ARG_SPACE}*={_ARG_SPACE}*|{_ARG_SPACE}+)"
-_ESCAPED_QUOTE = r"""(?P<quote>\\["'])(?:(?!(?P=quote))[^\r\n])*(?P=quote)"""
-_CREDENTIAL_WORD = rf"""(?:{_ESCAPED_QUOTE} | "(?:\\[\s\S]|[^"\\])*" | '[^']*' |
-    \\(?:\r\n|[\s\S]) | [^\s"'\\;&|<>])+"""
-_CREDENTIAL_VALUE = rf"""(?:{_CREDENTIAL_WORD}(?:"[^\r\n]*|'[^\r\n]*)?|"[^\r\n]*|'[^\r\n]*)"""
-_CURL_CREDENTIAL = re.compile(
-    rf"""(?<![\w-])(?P<prefix>(?P<flag_quote>\\?["'])?(?:
-        --(?:proxy-)?user(?:(?P=flag_quote))?{_ARG_SEPARATOR}
-        |(?P<short>-[uU])(?P<separator>(?:(?P=flag_quote))?{_ARG_SEPARATOR})?
-    ))(?P<value>{_CREDENTIAL_VALUE})""", re.VERBOSE,
-)
-_COMMAND_TOKEN = re.compile(
-    rf"{_ARG_SPACE}+|(?P<boundary>&&|\|\||[;|\n])|(?P<word>{_CREDENTIAL_VALUE})", re.VERBOSE,
-)
-_SENSITIVE_FLAG = re.compile(
-    rf"""(?P<prefix>(?<![\w-])--(?:token|api-key|apikey|password|passwd|secret|auth|bearer)
-        ["']?{_ARG_SEPARATOR})(?P<value>{_VALUE})""", re.IGNORECASE | re.VERBOSE,
-)
-_HEADER = re.compile(
-    rf"""(?P<prefix>(?<![\w-])(?:--header["']?{_ARG_SEPARATOR}|-H(?:["']?{_ARG_SEPARATOR})?))
-        (?P<value>{_VALUE})""", re.VERBOSE,
-)
-_SENSITIVE_HEADER_NAME = (
-    r"(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth(?:-[\w-]+)?|x-[\w-]*token)"
-)
-_SENSITIVE_HEADER = re.compile(rf"""^[\s"'\\$]*{_SENSITIVE_HEADER_NAME}[\s"'\\]*:""", re.I)
-_RAW_SENSITIVE_HEADER = re.compile(
-    rf"^(?P<prefix>[ \t]*(?:[<>][ \t]+)?{_SENSITIVE_HEADER_NAME}[ \t]*:)[^\r\n]*", re.I | re.M,
-)
-_UNQUOTED_HEADER_TAIL = re.compile(r"[^;|&<>\r\n]*")
-_ASSIGNMENT = re.compile(
-    rf"""(?<![\w-])(?:(?P<double>")|(?P<single>'))?(?P<key>[A-Za-z_][A-Za-z0-9_]*)=
-        (?(double)(?:\\[^\r\n]|[^"\\\r\n])*"|(?(single)[^'\r\n]*'|{_VALUE}))""", re.VERBOSE,
-)
-_SENSITIVE_KEY = re.compile(r"token|secret|password|passwd|api_?key|auth|cookie|credential", re.I)
 _USAGE_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
                "reasoning_output_tokens")
 _CACHE_LIMIT = 64
@@ -88,95 +49,12 @@ class CommandOutputNotFoundError(Exception):
     pass
 
 
-def _mask_headers(text):
-    parts = []
-    previous = 0
-    for match in _HEADER.finditer(text):
-        if match.start() < previous:
-            continue
-        value = match["value"]
-        if _SENSITIVE_HEADER.match(value):
-            end = match.end()
-            if not value.startswith(('"', "'", "\\'", '\\"', "$'", '$"')):
-                end = _UNQUOTED_HEADER_TAIL.match(text, end).end()
-            parts.extend((text[previous:match.start()], match["prefix"], _REDACTED))
-            previous = end
-    parts.append(text[previous:])
-    return "".join(parts)
-
-
-def _mask_assignment(match):
-    if not _SENSITIVE_KEY.search(match["key"]):
-        return match[0]
-    quote = match["double"] or match["single"] or ""
-    return f"{quote}{match['key']}={_REDACTED}{quote}"
-
-
-def _mask_curl_segment(text, words, offset):
-    command_start = None
-    name = ""
-    for word in words:
-        candidate = word[0].strip("\"'").rsplit("/", 1)[-1]
-        if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", word[0]) or candidate in ("command", "env", "exec", "sudo"):
-            continue
-        command_start, name = word.start(), candidate
-        break
-    invokes_curl = name.lower() in ("curl", "curl.exe")
-
-    def mask(match):
-        value = match["value"]
-        separator = match["separator"]
-        if (not match["short"] or invokes_curl or ":" in value
-                or separator and "=" in separator
-                or not separator and value.startswith(('"', "'", '\\"', "\\'"))):
-            return match["prefix"] + _REDACTED
-        return match[0]
-
-    if name in ("bash", "dash", "ksh", "sh", "zsh"):
-        # A shell's -c argument has its own command boundaries.
-        for option, script in zip(words, words[1:]):
-            if option.start() > command_start and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", option[0]):
-                value = script[0]
-                if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
-                    start, end = script.start() - offset + 1, script.end() - offset - 1
-                    return (_CURL_CREDENTIAL.sub(mask, text[:start])
-                            + _mask_curl_credentials(text[start:end])
-                            + _CURL_CREDENTIAL.sub(mask, text[end:]))
-                break
-    return _CURL_CREDENTIAL.sub(mask, text)
-
-
-def _mask_curl_credentials(text):
-    if not any(flag in text for flag in ("--proxy-user", "-u", "-U")):
-        return text
-    parts = []
-    start = 0
-    words = []
-    for token in _COMMAND_TOKEN.finditer(text):
-        if token["boundary"]:
-            parts.extend((_mask_curl_segment(text[start:token.start()], words, start), token[0]))
-            start = token.end()
-            words.clear()
-        elif token["word"]:
-            words.append(token)
-    parts.append(_mask_curl_segment(text[start:], words, start))
-    return "".join(parts)
-
-
 def redact_untrusted_text(text, *, mask_cli_args=False):
-    if mask_cli_args:
-        text = _mask_curl_credentials(text)
-        text = _mask_headers(text)
-        text = _SENSITIVE_FLAG.sub(lambda match: match["prefix"] + _REDACTED, text)
-        text = _ASSIGNMENT.sub(_mask_assignment, text)
-    # The general secret masker would remove some header names along with their values.
-    parts = []
-    start = 0
-    for header in _RAW_SENSITIVE_HEADER.finditer(text):
-        parts.extend((env.redact_secrets(text[start:header.start()]), header["prefix"] + " " + _REDACTED))
-        start = header.end()
-    parts.append(env.redact_secrets(text[start:]))
-    return "".join(parts)
+    return env.redact_secrets(text, mask_cli_args=mask_cli_args)
+
+
+def command_output(item):
+    return _text(item.get("aggregated_output") or item.get("output") or "")
 
 
 def truncate_utf8(text, max_bytes):
@@ -242,8 +120,8 @@ def _item_event(event_type, item):
             "exit_code": _integer(item.get("exit_code")), "command": command, "command_truncated": truncated,
         }
         if completed:
-            output = item.get("aggregated_output", item.get("output"))
-            redacted = redact_untrusted_text(_text(output), mask_cli_args=True)
+            output = command_output(item)
+            redacted = env.redact_secrets(output)
             preview, truncated = truncate_utf8(redacted, 4096)
             event.update(output_preview=preview, output_bytes=_text_bytes(output), output_truncated=truncated)
             if truncated:
@@ -609,7 +487,7 @@ def read_command_output(events_fd, *, run_id, start_offset, end_offset, item_id=
     command_id = _short(item.get("id"))
     if item_id is not None and command_id != item_id:
         raise CommandOutputNotFoundError
-    output = item.get("aggregated_output", item.get("output"))
+    output = command_output(item)
     text, truncated = _preview(output, max_output_bytes)
     return {
         "v": 1, "run_id": run_id, "generation": generation, "item_id": command_id,

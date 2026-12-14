@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CodexOrchestratorEvidence",
-  "description": "Use complete, self-contained sentences for prose and preserve exact file:line or source_id anchors, symbols, commands, and measured numbers. Omit internal codes, working shorthand, and invented labels. Explicitly disclose skipped checks, unverified claims, and unresolved blockers.",
+  "description": "Use self-contained prose. Preserve exact file:line or source_id anchors, symbols, commands, measurements, and units. Disclose skipped checks, unverified assumptions, and unresolved blockers.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -25,13 +25,13 @@
     },
     "summary": {
       "type": "string",
-      "description": "State the outcome and its evidence in self-contained sentences. Identify skipped checks and unresolved uncertainty."
+      "description": "State the outcome, supporting evidence, and remaining uncertainty."
     },
     "root_cause_or_design": {
       "type": "array",
       "items": {
         "type": "string",
-        "description": "Explain the root cause or design decision in a complete sentence with its relevant conditions."
+        "description": "Explain the root cause or design decision and the conditions that matter."
       }
     },
     "changes": {
@@ -48,19 +48,19 @@
         "properties": {
           "file": {
             "type": "string",
-            "description": "Give the exact repository-relative file path. Use the real path in place of any internal label."
+            "description": "Give the exact repository-relative path."
           },
           "symbol": {
             "type": "string",
-            "description": "Give the exact code symbol as written in the repository, including its qualifier when needed."
+            "description": "Give the exact symbol, qualified where needed."
           },
           "what_changed": {
             "type": "string",
-            "description": "Describe the behavior that changed in a complete sentence."
+            "description": "Describe the change in behavior."
           },
           "why": {
             "type": "string",
-            "description": "Explain why the change was necessary and which requirement it addresses in a complete sentence."
+            "description": "Explain which requirement motivated the change."
           }
         }
       }
@@ -78,15 +78,15 @@
         "properties": {
           "claim": {
             "type": "string",
-            "description": "State the evidence-backed claim in a complete sentence that stands on its own."
+            "description": "State the claim supported by this evidence."
           },
           "location": {
             "type": "string",
-            "description": "Give the exact repository-relative file:line anchor and relevant symbol. State explicitly if the location could not be verified."
+            "description": "Cite the exact repository-relative file:line and symbol, or flag an unverified location."
           },
           "detail": {
             "type": "string",
-            "description": "Explain in complete sentences what the cited evidence establishes and where its scope ends."
+            "description": "Explain what the evidence establishes and its limits."
           }
         }
       }
@@ -104,14 +104,14 @@
         "properties": {
           "command": {
             "type": "string",
-            "description": "Record the exact command that ran, including arguments. Report skipped commands in the field for gaps instead of inventing a run."
+            "description": "Record the exact command and arguments run. Report skipped checks in risks_and_decisions."
           },
           "exit_code": {
             "type": "integer"
           },
           "key_output": {
             "type": "string",
-            "description": "State the observed result in a complete sentence, preserving exact measurements or relevant output excerpts."
+            "description": "Preserve relevant output excerpts and exact measurements with units."
           }
         }
       }
@@ -120,7 +120,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "description": "Describe each decision, unresolved risk, skipped check, or unverified assumption in a self-contained sentence."
+        "description": "Identify decisions, unresolved risks, skipped checks, and unverified assumptions."
       }
     }
   }

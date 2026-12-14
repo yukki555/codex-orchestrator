@@ -398,6 +398,16 @@ class HandoffValidationAndInspectTests(HandoffFixture):
             ("ésk-observed-touch", "sk-observed-touch", openai),
             ("foo_sk-observed-touch", "sk-observed-touch", openai),
             ("Authorization: Basic abcdefghijk", "abcdefghijk", "Authorization/API-Key header"),
+            ("Authorization: Basic\n  SYNTHVALUE", "SYNTHVALUE", "Authorization/API-Key header"),
+            ("tool --password SYNTHVALUE", "SYNTHVALUE", "CLI credential flag"),
+            ("tool --auth Basic SYNTHVALUE", "SYNTHVALUE", "CLI credential flag"),
+            ("error: Cookie: session=SYNTHVALUE", "SYNTHVALUE", "Authorization/API-Key header"),
+            ("ERROR X-Auth-Token: SYNTHVALUE", "SYNTHVALUE", "Authorization/API-Key header"),
+            ("API_KEY=SYNTHVALUE", "SYNTHVALUE", "API key assignment"),
+            ("GITHUB_TOKEN=SYNTHVALUE", "SYNTHVALUE", "Credential assignment"),
+            ('PASSWORD="SYNTHVALUE with spaces"', "SYNTHVALUE", "Credential assignment"),
+            ("curl -u user:SYNTHVALUE", "SYNTHVALUE", "CLI credential flag"),
+            ("curl --user 'user:SYNTHVALUE'", "SYNTHVALUE", "CLI credential flag"),
             ("X-API-Key: fixture-header-value", "fixture-header-value", "Authorization/API-Key header"),
             ("Bearer fixture-bearer-value", "fixture-bearer-value", "Bearer token"),
             ("https://fixture-user:fixture-password@example.invalid", "fixture-password", "URL credentials"),
@@ -426,6 +436,9 @@ class HandoffValidationAndInspectTests(HandoffFixture):
         overlap = "mask-observed-xoxb-fixture"
         self.assertEqual(packet_secret_findings(overlap), [(overlap.index("xoxb"), "Slack token")])
         self.assertEqual(redact_packet_secrets(overlap), "mask-observed-[REDACTED]")
+        prose = "author=local tokens=1200 python3 -u app.py && curl --user-agent example"
+        self.assertEqual(packet_secret_findings(prose), [])
+        self.assertEqual(redact_packet_secrets(prose), prose)
 
     def test_bootstrap_prompt_includes_overview_inline_every_third_hop(self):
         for hop_index, expects_overview in ((2, False), (3, True), (4, False), (6, True)):

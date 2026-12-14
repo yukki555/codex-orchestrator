@@ -24,8 +24,9 @@ class CodexParallelGitTests(CodexGitTestCase):
         argv = ["parallel", str(SCRIPTS / "run_codex.sh"), "--dir", str(self.repo),
                 "--manifest", str(manifest), "--out-dir", str(self.out), *map(str, flags)]
 
-        def worker(command, stdout, stderr, task_out):
+        def worker(command, stdout, stderr, task_out, *, parent_custody):
             target = Path(command[command.index("--dir") + 1])
+            self.assertEqual(parent_custody, command[1] == "implement" and target != self.repo)
             invocation = command[command.index("--invocation-id") + 1]
             edit(target, task_out)
             (task_out / "summary.json").write_text(json.dumps({
@@ -70,6 +71,8 @@ class CodexParallelGitTests(CodexGitTestCase):
         self.out = self.temp / "parallel-verified"
         (self.repo / "A.txt").write_text("Dirty caller checkout.\n")
         self.env.pop("CODEX_ORCH_VERIFY_ISOLATE_HOME")
+        self._run_parallel_preflight("--dir", self.repo, "--manifest", self._manifest([entry]),
+                                     "--dirty-policy", "fail", real_git=True, error="uncommitted changes")
         summary = self._run_batch([entry], "--verify-preset", "home", "--verify-isolate-home")
         self.assertEqual(summary["tasks"][0]["timeout_s"], 17)
         self.assertTrue(summary["tasks"][0]["base_dirty_warning"])
@@ -78,6 +81,42 @@ class CodexParallelGitTests(CodexGitTestCase):
         self.assertIs(record["home_isolated"], True)
         self.assertEqual(record["trust_mode"], "local_host_user_isolated_home")
         self.assertFalse(Path(record["stdout_tail"].strip()).exists())
+
+    def test_manifest_rejects_depends_on_and_concurrent_shared_external_roots(self):
+        entries = [{"name": name, "mode": "implement"} for name in ("first", "second")]
+        dependent = [entries[0], {**entries[1], "depends_on": []}]
+        self._run_parallel_preflight("--dir", self.repo, "--manifest", self._manifest(dependent),
+                                     real_git=True, error="depends_on is not supported by run_codex_parallel.sh")
+        nested = self.corpus / "nested"
+        nested.mkdir()
+        for second in (self.corpus, nested):
+            manifest = self._manifest([{**entry, "add_dirs": [str(path)]}
+                                       for entry, path in zip(entries, (self.corpus, second))])
+            self._run_parallel_preflight("--dir", self.repo, "--manifest", manifest, real_git=True,
+                                         error="overlapping writable directories")
+        self._run_custody_batch([{**entry, "add_dirs": [str(self.corpus)]} for entry in entries],
+                                "--max-parallel", 1, edit=lambda *_: None)
+
+    def test_managed_external_root_cannot_overlap_in_place_worker_target(self):
+        nested = self.corpus / "nested"
+        nested.mkdir()
+        for extra, target in ((self.corpus, self.corpus), (nested, self.corpus), (self.corpus, nested)):
+            entries = [{"name": "git", "mode": "implement", "add_dirs": [str(extra)]},
+                       {"name": "direct", "mode": "implement", "dir": str(target)}]
+            self._run_parallel_preflight("--dir", self.repo, "--manifest", self._manifest(entries),
+                                         real_git=True, error="overlapping writable directories")
+
+    def test_direct_writer_cannot_cover_managed_worktree_destination(self):
+        self.out.mkdir()
+        for target in (self.out, self.out.parent):
+            entries = [{"name": "git", "mode": "implement"},
+                       {"name": "direct", "mode": "implement", "dir": str(target)}]
+            options = parallel_runner.usage().parse_args([
+                "--dir", str(self.repo), "--manifest", str(self._manifest(entries)), "--out-dir", str(self.out),
+            ])
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "overlapping writable directories"):
+                parallel_runner.prepare_tasks(options, self.out.resolve(), verify_requested=False)
+        self.assertFalse((self.out / "_worktrees").exists())
 
     def test_dirty_initialized_submodule_is_rejected_in_custody_and_preflight(self):
         from codex_orch.verify import snapshot_worktree_tree
@@ -136,6 +175,9 @@ class CodexParallelGitTests(CodexGitTestCase):
         task, = summary["tasks"]
         self.assertEqual(task["status"], "ok")
         patch = self._assert_custody(task, ["A.txt", "B.txt", "C.txt", "D.bin"])
+        self.assertNotIn("patch", self._read_json(self.out / "changes" / "summary.json"))
+        self.assertTrue(summary["ready_to_apply"])
+        self.assertIn(str(patch), summary["merge_check"][0]["apply_command"])
         self.assertIsNone(task["worktree_dir"])
         self.assertEqual(list((self.out / "_worktrees").iterdir()), [])
         self.assertNotIn(b"__pycache__/noise.pyc", patch.read_bytes())
@@ -221,11 +263,26 @@ class CodexParallelGitTests(CodexGitTestCase):
         self.assertEqual(summary["status"], "error")
         task, = summary["tasks"]
         self.assertEqual(task["exit_code"], 17)
+        self.assertIsNone(summary["merge_check"][0]["apply_command"])
         self._assert_custody(task, ["A.txt", "B.txt"])
         worktree = Path(task["worktree_dir"])
         self.assertEqual(self._git(worktree, "diff", "--cached", "--name-only"), b"A.txt\n")
         self.assertEqual(self._git(worktree, "diff", "--name-only"), b"B.txt\n")
         self.assertIn(os.fsencode(worktree), self._git(self.repo, "worktree", "list", "--porcelain"))
+
+    def test_parallel_prune_failure_after_removal_retains_only_warning(self):
+        git = parallel_runner.git
+
+        def fail_prune(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "prune"):
+                raise RuntimeError("prune failed")
+            return git(repo, *args, **kwargs)
+
+        with mock.patch.object(parallel_runner, "git", side_effect=fail_prune):
+            summary = self._run_custody_batch([{"name": "worker", "mode": "implement"}],
+                                              edit=lambda target, _: (target / "A.txt").write_text("edit"))
+        self.assert_fields(summary["tasks"][0], worktree_dir=None, worktree_preserved=False,
+                           cleanup_warning="prune failed", status="ok")
 
     def test_registered_worktree_survives_custody_or_git_cleanup_failure(self):
         def edit(target, _artifacts):
@@ -246,10 +303,11 @@ class CodexParallelGitTests(CodexGitTestCase):
             with self.subTest(case=case):
                 self.out = self.temp / case
                 self.env["TEST_CODEX_GIT_FAILURE"] = case
-                summary = self._run_custody_batch([{"name": "worker", "mode": "implement"}], edit=edit, exit_code=1)
+                code = 1 if case == "custody" else 0
+                summary = self._run_custody_batch([{"name": "worker", "mode": "implement"}], edit=edit, exit_code=code)
                 task, = summary["tasks"]
-                self.assertEqual(task["status"], "error")
-                self.assertIn(reason, task["error"])
+                self.assert_fields(task, status="error" if code else "ok", exit_code=code)
+                self.assertIn(reason, task["error" if code else "cleanup_warning"])
                 self.assertIs(task["custody_verified"], case == "cleanup")
                 worktree = Path(task["worktree_dir"])
                 self.assertEqual((worktree / "A.txt").read_text(encoding="utf-8"), "worker change\n")
@@ -307,6 +365,7 @@ class CodexParallelGitTests(CodexGitTestCase):
         self.assertEqual(check["base_oid"], self.base_oid)
         self.assertIs(check["base_reconstruct_ok"], True)
         self.assertIs(check["target_apply_ok"], False)
+        self.assertIsNone(check["apply_command"])
         self.assertEqual((self.repo / "A.txt").read_text(encoding="utf-8"), "conflicting local A\n")
 
     def test_linked_checkouts_use_their_own_base_oids(self):
@@ -399,6 +458,89 @@ class CodexParallelGitTests(CodexGitTestCase):
         registered = self._git(self.repo, "worktree", "list", "--porcelain")
         self.assertEqual(registered.count(b"worktree "), 1)
 
+    def test_parallel_ownership_respects_contract_and_read_only_siblings(self):
+        (self.repo / ".codex-orchestrator.json").write_text(json.dumps({"allowed_paths": ["A.txt"]}))
+        self._commit_fixture()
+        self._run_batch([{"name": "writer", "mode": "implement", "allowed_paths": ["*.txt"]},
+                         {"name": "reader", "mode": "research"}])
+        for task in ("reader", "writer"):
+            prompt = (self.out / task / "effective_prompt.md").read_text()
+            self.assertIn("| writer | A.txt |", prompt)
+            self.assertEqual("Edit only within your scope" in prompt, task == "writer")
+
+    def test_parallel_overlapping_but_mergeable_patches_have_no_apply_command(self):
+        (self.repo / "A.txt").write_text("".join(f"{i}\n" for i in range(20)))
+        self._commit_fixture()
+
+        def edit(target, artifacts):
+            path = target / "A.txt"
+            lines = path.read_text().splitlines(keepends=True)
+            lines[0 if artifacts.name == "first" else -1] = "changed\n"
+            path.write_text("".join(lines))
+
+        entries = [{"name": name, "mode": "implement"} for name in ("first", "last")]
+        summary = self._run_custody_batch(entries, edit=edit)
+        check, = summary["merge_check"]
+        self.assertFalse(summary["ready_to_apply"])
+        self.assert_fields(check, base_reconstruct_ok=True, target_apply_ok=True,
+                           overlapping_files=["A.txt"], apply_command=None)
+
+    def test_parallel_blocked_verdict_and_failed_empty_sibling_suppress_apply(self):
+        self._stub_action("""
+            import sys
+            if artifacts.name == 'failed':
+                sys.exit(17)
+            (target / 'A.txt').write_text('candidate')
+        """)
+        schema = self.corpus / "verdict.json"
+        schema.write_text(json.dumps({"type": "object", "properties": {"verdict": {"type": "string"}}}))
+        for name, entries, code in (
+            ("blocked", [{"name": "writer", "schema": str(schema)}], 0),
+            ("needs_review", [{"name": "writer", "schema": str(schema)}], 0),
+            ("failure", [{"name": "writer"}, {"name": "failed"}], 1),
+        ):
+            with self.subTest(case=name):
+                self.out = self.temp / name
+                self.env["TEST_CODEX_LAST_MESSAGE"] = json.dumps({"verdict": name})
+                result = self._run_wrapper("run_codex_parallel.sh", "--dir", self.repo, "--mode", "implement",
+                                           "--manifest", self._manifest(entries), exit_code=code)
+                summary = self._read_json(self.out / "parallel-summary.json")
+                self.assertFalse(summary["ready_to_apply"])
+                check, = summary["merge_check"]
+                self.assert_fields(check, apply_command=None, base_reconstruct_ok=True, target_apply_ok=True)
+                self.assertNotIn(" apply ", result.stdout)
+
+    def test_failed_second_repository_suppresses_all_apply_commands(self):
+        second = self.temp / "second"
+        self._git(self.repo, "worktree", "add", "--quiet", "--detach", second, self.base_oid)
+        self._stub_action("""
+            (target / 'A.txt').write_text('candidate')
+            if artifacts.name == 'failed':
+                raise SystemExit(17)
+        """)
+        summary = self._run_batch([{"name": "first", "mode": "implement"},
+                                   {"name": "failed", "mode": "implement", "dir": str(second)}], exit_code=1)
+        self.assert_fields(summary, status="error", merge_ok=True, ready_to_apply=False)
+        self.assertEqual([check["apply_command"] for check in summary["merge_check"]], [None, None])
+
+    def test_wall_time_includes_host_verification(self):
+        clock = parallel_runner.time
+        verify = parallel_runner.run_verifications
+        elapsed = 0
+
+        def delayed(*args):
+            nonlocal elapsed
+            result = verify(*args)
+            elapsed += 60
+            return result
+
+        with mock.patch.object(parallel_runner, "time", wraps=clock) as timer, \
+                mock.patch.object(parallel_runner, "run_verifications", side_effect=delayed):
+            timer.monotonic.side_effect = lambda: clock.monotonic() + elapsed
+            summary = self._run_custody_batch([{"name": "checked", "mode": "implement"}],
+                                              "--verify-cmd", "true", edit=lambda *_: None)
+        self.assertGreaterEqual(summary["wall_duration_s"], 60)
+
     def test_parallel_ownership_and_combined_verification(self):
         argv = ["python3", "-c", dedent('''\
             from pathlib import Path
@@ -440,6 +582,8 @@ class CodexParallelGitTests(CodexGitTestCase):
                 self._assert_proof(proof, command, command_exit)
                 self.assertIn("both worker patches applied", proof["stdout_tail"])
                 self.assertEqual(len(summary["merge_check"][0]["patches"]), 2)
+                self.assertEqual(summary["ready_to_apply"], command_exit == 0)
+                self.assertEqual(bool(summary["merge_check"][0]["apply_command"]), command_exit == 0)
                 self.assertEqual(self._git(self.repo, "status", "--porcelain"), b"")
 
     def test_parallel_out_of_scope_edit_fails_and_preserves_worktree(self):
@@ -450,6 +594,7 @@ class CodexParallelGitTests(CodexGitTestCase):
         summary = self._run_batch(entries, exit_code=5)
         task = summary["tasks"][0]
         self.assertEqual(summary["status"], "scope_violation")
+        self.assertIsNone(summary["merge_check"][0]["apply_command"])
         self.assertEqual((task["status"], task["exit_code"]), ("scope_violation", 5))
         self.assertEqual(task["allowed_violations"], ["B.txt"])
         worktree = Path(task["worktree_dir"])
@@ -461,9 +606,16 @@ class CodexParallelGitTests(CodexGitTestCase):
 class ParallelNonGitTests(CodexTestCase):
     def test_non_git_parallel_requires_concurrency_opt_in(self):
         manifest = self._manifest([{"name": name, "mode": "implement"} for name in ("one", "two")])
-        args = ("run_codex_parallel.sh", "--dir", self.corpus, "--manifest", manifest)
+        self._run_parallel_preflight("--dir", self.corpus, "--manifest", manifest, "--allow-shared-non-git",
+                                     "--max-parallel", "2", error="overlapping writable directories")
+        other = self.temp / "other"
+        other.mkdir()
         for options in (("--allow-shared-non-git", "--max-parallel", "2"), ("--max-parallel", "1")):
             with self.subTest(options=options):
+                tasks = [{"name": "one", "mode": "implement"}, {"name": "two", "mode": "implement"}]
+                if options[-1] == "2":
+                    tasks[1]["dir"] = str(other)
+                args = ("run_codex_parallel.sh", "--dir", self.corpus, "--manifest", self._manifest(tasks))
                 self.out = self.temp / options[-1]
                 result = self._run_wrapper(*args, *options)
                 summary = self._read_json(self.out / "parallel-summary.json")
@@ -610,13 +762,28 @@ class ParallelNonGitTests(CodexTestCase):
                 self._execute_worker_plan(task)
                 self._assert_exec_argv(self.out, search=search)
 
-    def test_parallel_timeout_zero_uses_worker_mode_default(self):
-        tasks = self._plan_workers([{"name": "inherited"}, {"name": "zero", "timeout": 0},
-                                    {"name": "positive", "timeout": 30}], "--timeout", "0")
-        for task, seconds in zip(tasks, (300, 300, 30)):
+    def test_parallel_timeout_omission_uses_nonzero_mode_default(self):
+        config = self._read_json(PROFILES)
+        config["defaults"]["timeout_by_mode"]["consult"] = 713
+        custom = self.temp / "profiles.json"
+        custom.write_text(json.dumps(config))
+        tasks = self._plan_workers([{"name": "default"}, {"name": "disabled", "timeout": 0}],
+                                   "--profiles-file", custom)
+        self.assertEqual([self._execute_worker_plan(task)["timeout_s"] for task in tasks], [713, 0])
+
+    def test_parallel_timeout_zero_is_forwarded_explicitly(self):
+        tasks = self._plan_workers([
+            {"name": "inherited"},
+            {"name": "zero", "timeout": 0, "stall_timeout": 0},
+            {"name": "positive", "timeout": 30, "stall_timeout": 45},
+        ], "--timeout", "0")
+        for task, seconds, stall in zip(tasks, (0, 0, 30), (300, 0, 45)):
             with self.subTest(task=task["name"]):
+                command = parallel_runner.worker_command(str(SCRIPTS / "run_codex.sh"), task, "fixture")
+                self.assertEqual(command[command.index("--timeout") + 1], str(seconds))
                 summary = self._execute_worker_plan(task)
                 self.assertEqual(summary["timeout_s"], seconds)
+                self.assertEqual(summary["stall_timeout_s"], stall)
 
     def test_declarative_profiles_single_and_parallel(self):
         config = self._read_json(PROFILES)

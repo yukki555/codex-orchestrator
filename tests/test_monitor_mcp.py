@@ -102,7 +102,7 @@ class MonitorMcpTests(TempDirTestCase):
                 "tools": {"listChanged": False},
                 "resources": {"subscribe": False, "listChanged": False},
             },
-            "serverInfo": {"name": "codex-monitor", "version": "4.5.0"},
+            "serverInfo": {"name": "codex-monitor", "version": "4.6.0"},
         }
         self.assertEqual(self.rpc("initialize", {"protocolVersion": "example-client-version"})["result"], expected)
         for params in ({}, {"protocolVersion": ""}, {"protocolVersion": False}):
@@ -439,7 +439,7 @@ run(async () => {
   const requests = (path) => mock.calls.filter((call) => call.arguments.path === path);
   const normalize = (value) => JSON.parse(JSON.stringify(value));
   await settle();
-  assert.deepEqual(normalize(mock.info), { name: "Codex Monitor", version: "4.5.0" });
+  assert.deepEqual(normalize(mock.info), { name: "Codex Monitor", version: "4.6.0" });
   assert.deepEqual(normalize(mock.options), { autoResize: false });
   assert.deepEqual(normalize(mock.capabilities), {});
   assert.equal(mock.registered, true);

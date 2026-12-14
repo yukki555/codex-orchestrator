@@ -6,6 +6,7 @@ import pwd
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -156,6 +157,19 @@ class TransportTests(CodexTestCase):
                     rollout.write_bytes((first_line if provider else "invalid JSON").encode("utf-8") + b"\n\xff\n")
                 self._run_single("resume", "--id", thread_id, "--dir", self.corpus, "--prompt", "Continue.")
                 self.assert_transport("openai_http" if provider == "openai_http" else None)
+
+    def test_resume_uses_rollout_when_prior_provider_is_missing_or_empty(self):
+        self.out.mkdir()
+        with mock.patch.object(single_runner, "_rollout_model_provider", return_value="openai_http") as lookup:
+            for selector, fields in ((("--id", "test-thread"), {}), (("--last",), {"model_provider": ""})):
+                with self.subTest(selector=selector):
+                    lookup.reset_mock()
+                    (self.out / "summary.json").write_text(json.dumps({
+                        "thread_id": "test-thread", "dir": str(self.corpus), "status": "ok", **fields,
+                    }), encoding="utf-8")
+                    self._run_single("resume", *selector, "--dir", self.corpus, "--prompt", "Continue.")
+                    lookup.assert_called_once_with("test-thread")
+                    self.assert_transport("openai_http")
 
     def test_resume_last_with_no_prior_summary_keeps_default(self):
         self.env["CODEX_ORCH_TRANSPORT"] = "https"
@@ -340,7 +354,8 @@ class SingleRunnerTests(CodexTestCase):
                 self.assertEqual(live_state._parse_config_scalar(scalar), expected)
 
     def test_reasoning_summary_defaults_are_adjacent_to_effort_for_known_models(self):
-        for args, expected_model in (((), "gpt-6.2-astra"), (("--model", "gpt-6.2-sol"), "gpt-6.2-sol")):
+        for args, expected_model in (((), "gpt-6.3-astra"), (("--model", "gpt-6.2-sol"), "gpt-6.2-sol"),
+                                     (("--model", "gpt-6.2-astra"), "gpt-6.2-astra")):
             with self.subTest(model=expected_model):
                 self._consult_in_process(*args)
                 argv = self._read_json(self.out / "codex-argv.json")
@@ -387,7 +402,7 @@ class SingleRunnerTests(CodexTestCase):
     def test_reasoning_summary_custom_profile_can_disable_or_change_the_default(self):
         path = self.temp / "profiles.json"
         config = self._read_json(PROFILES)
-        capability = config["models"]["gpt-6.2-astra"]
+        capability = config["models"]["gpt-6.3-astra"]
         for value in (None, "none", "auto", "concise"):
             with self.subTest(value=value):
                 if value is None:
@@ -402,12 +417,12 @@ class SingleRunnerTests(CodexTestCase):
 
     def test_reasoning_summary_resume_requires_a_prior_or_explicit_model(self):
         for index, (prior_fields, args, expected) in enumerate((
-            ({"model": "gpt-6.2-sol"}, (), True),
-            (None, ("--model", "gpt-6.2-astra"), True),
+            ({"model": "gpt-6.3-astra"}, (), True),
+            (None, ("--model", "gpt-6.3-astra"), True),
             (None, (), False),
             ({}, (), False),
             ({"model": "custom-model"}, (), False),
-            ({"model": "gpt-6.2-astra"}, ("--fast",), False),
+            ({"model": "gpt-6.3-astra"}, ("--fast",), False),
         )):
             with self.subTest(prior=prior_fields, args=args):
                 thread_id = f"resume-thread-{index}"
@@ -423,15 +438,15 @@ class SingleRunnerTests(CodexTestCase):
 
     def test_run_codex_read_only_structured_modes(self):
         image = self._image()
-        for mode, schema_name, max_cmds in (
-            ("research", "research", 24),
-            ("critique", "critique", 24),
-            ("analyze", "analysis", 24),
+        for mode, schema_name in (
+            ("research", "research"),
+            ("critique", "critique"),
+            ("analyze", "analysis"),
         ):
             with self.subTest(mode=mode):
                 self.out = self.temp / mode
                 schema = (REFERENCES / f"{schema_name}-output-schema.json").resolve()
-                search = mode == "critique"
+                search = mode == "research"
                 extra_args = ["--web-search", "--image", image] if search else []
                 self._run_single(
                     mode, "--dir", self.corpus, "--prompt", "Inspect the corpus.",
@@ -445,13 +460,25 @@ class SingleRunnerTests(CodexTestCase):
                 summary = self._read_json(self.out / "summary.json")
                 self.assert_fields(summary, status="ok", mode=mode, thread_id="test-thread")
                 self.assertEqual(summary["schema_file"], str(schema))
-                self.assertEqual(summary["max_cmds"], max_cmds)
+                self.assertEqual(summary["max_cmds"], 0)
+                prompt = (self.out / "effective_prompt.md").read_text()
+                self.assertNotIn("## Execution Budget", prompt)
+                self.assertIn("network_access=false", prompt)
+                if search:
+                    self.assertIn("Native web_search is enabled", prompt)
+                    self.assertIn("Cite exact URLs", prompt)
+                    self.assertIn("Do not bind localhost ports", prompt)
+                    self.assertIn("GUI browsers", prompt)
+                    self.assertNotIn("host verification", prompt)
+                    self.assertNotIn("offline sandbox", prompt)
+                else:
+                    self.assertIn("offline sandbox", prompt)
                 self.assertIs(summary["structured_valid"], True)
                 self.assertIs(summary["web_search"], search)
                 self.assertEqual(summary["images"], [str(image.resolve())] if search else [])
 
     def test_uncached_input_in_worker_facts_and_resume(self):
-        for cached, uncached in ((1_000_000, 250_000), (2_000_000, 0)):
+        for cached, uncached in ((1_000_000, 250_000), (2_000_000, None)):
             with self.subTest(cached=cached):
                 self.out = self.temp / str(cached)
                 self.env["TEST_CODEX_INPUT_TOKENS"] = "1250000"
@@ -459,7 +486,8 @@ class SingleRunnerTests(CodexTestCase):
                 result = self._consult_in_process("--stdout-mode", "facts")
                 summary = self._read_json(self.out / "summary.json")
                 self.assertEqual(summary["tokens"]["uncached_input"], uncached)
-                self.assertIn(f"tokens: in=1250000 cached={cached} uncached={uncached} out=1 reason=0",
+                display = uncached if uncached is not None else "unknown"
+                self.assertIn(f"tokens: in=1250000 cached={cached} uncached={display} out=1 reason=0",
                               result.stdout)
                 self._run_single("resume", "--id", "test-thread", "--dir", self.corpus,
                                   "--prompt", "Continue the inspection.")
@@ -481,7 +509,9 @@ class SingleRunnerTests(CodexTestCase):
         ''')
         runs = self.temp / "usage-runs"
         unknown = dict.fromkeys(("input", "cached", "cache_write", "uncached_input", "output", "reasoning"))
-        completed = {"type": "turn.completed", "usage": {"input_tokens": 0, "cache_write_input_tokens": 3}}
+        completed = {"type": "turn.completed", "usage": {
+            "input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 3,
+        }}
         for name, events, exit_code, expected, stdout_tokens, malformed in (
             ("failed", [{"type": "turn.failed", "error": {"message": "fixture error"}}], 1, unknown,
              "in=unknown cached=unknown uncached=unknown out=unknown reason=unknown", 0),
@@ -489,8 +519,8 @@ class SingleRunnerTests(CodexTestCase):
                        {"type": "turn.completed", "usage": {"input_tokens": False}}], 0, unknown,
              "in=unknown cached=unknown uncached=unknown out=unknown reason=unknown", 1),
             ("zero", [completed, {"type": "turn.completed", "usage": {}}], 0,
-             {**unknown, "input": 0, "uncached_input": 0, "cache_write": 3},
-             "in=0 cached=unknown uncached=0 out=unknown reason=unknown cache_write=3", 0),
+             {**unknown, "input": 0, "cached": 0, "uncached_input": 0, "cache_write": 3},
+             "in=0 cached=0 uncached=0 out=unknown reason=unknown cache_write=3", 0),
         ):
             with self.subTest(case=name):
                 self.out = runs / name
@@ -520,8 +550,57 @@ class SingleRunnerTests(CodexTestCase):
         )) + "\n", encoding="utf-8")
         _, telemetry, _, _ = single_runner.event_telemetry(events)
         self.assert_fields(telemetry, usage_reported=True, malformed_event_lines=0, tokens={
-            "input": 140, "cached": 25, "cache_write": 0, "uncached_input": 115, "output": 8, "reasoning": None,
+            "input": 140, "cached": 25, "cache_write": 0, "uncached_input": None, "output": 8, "reasoning": None,
         })
+
+    def test_uncached_input_needs_valid_cache_counts_on_each_input_turn(self):
+        events = self.temp / "events.jsonl"
+        for usage, expected in (
+            ({"input_tokens": 40}, None), ({"input_tokens": 0}, None),
+            ({"input_tokens": 40, "cached_input_tokens": 41}, None),
+            ({"input_tokens": 40, "cached_input_tokens": -1}, None),
+            ({"input_tokens": 40, "cached_input_tokens": 10}, 105),
+            ({"output_tokens": 5}, 75), ({"cached_input_tokens": 8}, 75),
+        ):
+            with self.subTest(usage=usage):
+                events.write_text("".join(json.dumps({"type": "turn.completed", "usage": row}) + "\n"
+                                          for row in (usage, {"input_tokens": 100, "cached_input_tokens": 25})))
+                _, telemetry, _, _ = single_runner.event_telemetry(events)
+                self.assertEqual(telemetry["tokens"]["uncached_input"], expected)
+
+    def test_output_fallback_counts_bytes_and_redacts_failure_tail(self):
+        events = self.temp / "events.jsonl"
+        output = ("界" * 1024 + " error: Cookie: session=" + "hidden" * 100
+                  + "\nAPI_KEY=hidden\n --password hidden")
+        events.write_text(json.dumps({"type": "item.completed", "item": {
+            "type": "command_execution", "exit_code": 1, "aggregated_output": "", "output": output,
+        }}))
+        _, telemetry, progress, _ = single_runner.event_telemetry(events)
+        self.assertEqual(telemetry["cmd_output_kb"], round(len(output.encode()) / 1024, 2))
+        tail = progress["failed_commands"][0]["output_tail"]
+        self.assertTrue(tail.endswith(" --password [REDACTED]"))
+        self.assertNotIn("hidden", tail)
+
+    def test_terminal_turn_failure_overrides_zero_exit_until_a_completed_turn(self):
+        self._stub_action('''\
+            import json
+            import os
+            for event in json.loads(os.environ["TEST_CODEX_EVENTS"]):
+                print(json.dumps(event))
+            raise SystemExit(0)
+        ''')
+        failed = {"type": "turn.failed", "error": {"message": "worker failed"}}
+        completed = {"type": "turn.completed"}
+        for events, expected in (([completed, failed], 1), ([failed, completed], 0), ([{"type": "turn.failed"}], 1)):
+            with self.subTest(events=events):
+                self.env["TEST_CODEX_EVENTS"] = json.dumps(events)
+                result = self._consult_in_process("--stdout-mode", "facts", exit_code=expected)
+                summary = self._read_json(self.out / "summary.json")
+                self.assert_fields(summary, status="error" if expected else "ok", exit_code=expected,
+                                   codex_exit_code=0, terminal_turn_failed=bool(expected))
+                self.assertEqual("failure_summary:" in result.stdout, bool(expected))
+                if events[-1] == failed:
+                    self.assertIn("error_excerpt: turn.failed: worker failed", result.stdout)
 
     def test_resume_advises_at_cumulative_input_threshold_even_with_cache_hits(self):
         self.env["TEST_CODEX_CACHED_INPUT_TOKENS"] = "1500000"
@@ -535,28 +614,93 @@ class SingleRunnerTests(CodexTestCase):
                 if tokens == 1_500_000:
                     self.assertTrue(summary["resume_bloat_warning"])
                     self.assertIn("prior cumulative input tokens (1,500,000) >= 1,500,000", result.stderr)
+                    self.assertIn("cumulative billed usage", result.stderr)
+                    self.assertIn("cumulative billed usage", result.stdout)
                     self.assertIn("start a fresh implement from compact facts if progress stalls", result.stderr)
                 else:
                     self.assertFalse(summary["resume_bloat_warning"])
                 self.assertNotIn("prior uncached input tokens", result.stderr)
 
+    def test_implement_defaults_to_offline_workspace_write(self):
+        self._run_single("implement", "--dir", self.corpus, "--prompt", "Update the UI.")
+        argv = self._read_json(self.out / "codex-argv.json")
+        self.assertEqual(argv[argv.index("-s") + 1], "workspace-write")
+        self.assertEqual(self._read_json(self.out / "summary.json")["sandbox"], "workspace-write")
+        prompt = (self.out / "effective_prompt.md").read_text()
+        self.assertIn("## Execution Guidance", prompt)
+        self.assertIn("~/.agents/skills/*", prompt)
+        self.assertIn("network_access=false", prompt)
+        self.assertIn("127.0.0.1", prompt)
+        self.assertNotIn("task.finish()", prompt)
+
+    def test_implement_full_access_enables_local_visual_verification(self):
+        for flags in ((), ("--max-cmds", "0", "--no-clarity-footer"), ("--web-search", "--max-cmds", "0")):
+            with self.subTest(flags=flags):
+                self._run_single("implement", "--dir", self.corpus, "--prompt", "Update the UI.",
+                                 "--sandbox", "danger-full-access", *flags)
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertEqual(argv[argv.index("-s") + 1], "danger-full-access")
+                self.assertEqual(self._read_json(self.out / "summary.json")["sandbox"], "danger-full-access")
+                prompt = (self.out / "effective_prompt.md").read_text()
+                self.assertIn("ego-browser", prompt)
+                self.assertIn("temporary localhost ports", prompt)
+                self.assertIn("Stop temporary servers and close TaskSpaces with task.finish() before exiting.", prompt)
+                self.assertIn("Stay strictly within the Spec scope. Never touch remote clusters or unrelated files.", prompt)
+                self.assertNotIn("## Execution Budget", prompt)
+                self.assertEqual("## Execution Guidance" in prompt, "--max-cmds" not in flags)
+                self.assertNotIn("network_access=false", prompt)
+
+    def test_invalid_sandbox_choices_fail_preflight(self):
+        for mode, sandbox, error in (
+            ("implement", "read-only", "implement --sandbox must be 'workspace-write' or 'danger-full-access'"),
+            ("consult", "danger-full-access", "mode 'consult' does not support --sandbox 'danger-full-access'"),
+            ("resume", "invalid", "--sandbox must be 'read-only', 'workspace-write', or 'danger-full-access'"),
+        ):
+            with self.subTest(mode=mode, sandbox=sandbox):
+                args = ("--last",) if mode == "resume" else ()
+                self._run_single(mode, "--dir", self.corpus, "--prompt", "Check the UI.", *args,
+                                 "--sandbox", sandbox, exit_code=2, error=error)
+
     def test_run_codex_offline_default_precedes_extra_config(self):
         self._run_single(
             "consult", "--dir", self.corpus, "--prompt", "Inspect the corpus.",
-            "--use-user-config", "-c", 'web_search="live"', "-c", "features.apps=true",
+            "--use-user-config", "-c", 'approval_policy="on-request"',
+            "-c", 'web_search="live"', "-c", "features.apps=true",
         )
-        self._assert_exec_argv(self.out)
+        self._assert_exec_argv(self.out, isolated=False)
         argv = self._read_json(self.out / "codex-argv.json")
         configs = [value for flag, value in zip(argv, argv[1:]) if flag == "-c"]
+        self.assertEqual(
+            [value for value in configs if value.startswith("approval_policy=")],
+            ['approval_policy="never"', 'approval_policy="on-request"'],
+        )
         self.assertEqual(
             [value for value in configs if value.startswith("web_search=")],
             ['web_search="disabled"', 'web_search="live"'],
         )
         self.assertEqual(
             [value for value in configs if value.startswith("features.apps=")],
-            ["features.apps=false", "features.apps=true"],
+            ["features.apps=true"],
         )
         self.assertEqual(self._read_json(self.out / "summary.json")["review_target"], "")
+
+    def test_apps_config_is_independent_of_web_search(self):
+        for search in ((), ("--web-search",)):
+            for args, expected in (
+                ((), ["features.apps=false"]),
+                (("-c", "features.apps=true"), ["features.apps=true"]),
+                (("-c", "features.apps=false"), ["features.apps=false"]),
+                (("-c", "features.apps = true"), ["features.apps = true"]),
+                (("-c", "profiles.example.features.apps=true"), ["features.apps=false"]),
+                (("--profile", "example"), []),
+                (("--with-mcp",), []),
+                (("--use-user-config",), []),
+            ):
+                with self.subTest(search=search, args=args):
+                    self._consult_in_process(*search, *args)
+                    argv = self._read_json(self.out / "codex-argv.json")
+                    self.assertEqual([v for v in argv if v.startswith("features.apps")], expected)
+                    self.assertEqual('web_search="disabled"' in argv, not search)
 
     def test_run_codex_rejects_unreadable_explicit_config_and_rules(self):
         script = "run_codex.sh"
@@ -588,15 +732,24 @@ class SingleRunnerTests(CodexTestCase):
                 )
                 self.assertFalse((self.out / "summary.json").exists())
 
+    def test_config_and_rules_read_checks_use_codex_home(self):
+        self.env["CODEX_HOME"] = str(self.corpus)
+        access = os.access
+        for flag, filename in (("--use-user-config", "config.toml"), ("--use-rules", "rules")):
+            path = self.corpus / filename
+            path.touch()
+            with mock.patch.object(os, "access", side_effect=lambda p, mode: p != path and access(p, mode)):
+                self._consult_in_process(flag, exit_code=2, error=f"requires read access to {path}")
+
     def test_launcher_forwards_service_tier_and_reports_astra_downgrade(self):
         result = self._run_wrapper("run_codex.sh", "research", "--dir", self.corpus, "--prompt", "Inspect.",
                                    "--speed", "ultrafast")
         summary = self._read_json(self.out / "summary.json")
         self.assertEqual(tuple(summary[key] for key in ("model", "effort", "speed")),
-                         ("gpt-6.2-astra", "xhigh", "fast"))
+                         ("gpt-6.3-astra", "xhigh", "fast"))
         self.assertIs(summary["fast"], True)
         self.assertIn('service_tier="fast"', self._read_json(self.out / "codex-argv.json"))
-        self.assertIn("gpt-6.2-astra does not support ultrafast", result.stderr)
+        self.assertIn("gpt-6.3-astra does not support ultrafast", result.stderr)
 
     def test_run_codex_isolates_child_environment_and_artifacts(self):
         forbidden = dict.fromkeys((
@@ -732,6 +885,72 @@ class SingleRunnerTests(CodexTestCase):
                 self.assertIn(f"sandbox_workspace_write.writable_roots={json.dumps([str(self.corpus), str(writable)])}",
                               argv)
 
+    def test_writable_resume_checks_target_and_inherited_roots_for_self_edit(self):
+        prior = self.temp / "runs" / "prior" / "summary.json"
+        prior.parent.mkdir(parents=True)
+        prior.write_text(json.dumps({"thread_id": "previous", "add_dirs": [str(SCRIPTS)]}))
+        for target, sandbox in ((ROOT, "workspace-write"), (ROOT, "danger-full-access"),
+                                (self.corpus, "workspace-write")):
+            with self.subTest(target=target, sandbox=sandbox):
+                self._run_single("resume", "--dir", target, "--id", "previous", "--prompt", "Continue.",
+                                 "--sandbox", sandbox, exit_code=2, error="overlaps the running orchestrator")
+
+    def test_structured_resume_inherits_schema_and_effort_from_prior_mode(self):
+        prior = self.temp / "runs" / "prior" / "summary.json"
+        prior.parent.mkdir(parents=True)
+        for mode, schema in (("review", "review"), ("research", "research"), ("critique", "critique"),
+                             ("analyze", "analysis"), ("implement", "codex"), ("unknown", "codex")):
+            with self.subTest(mode=mode):
+                prior.write_text(json.dumps({"thread_id": "previous", "mode": mode,
+                                             "model": "gpt-6.3-astra", "effort": "persistent"}))
+                for thread in ("previous", "test-thread"):
+                    self._run_single("resume", "--dir", self.corpus, "--id", thread, "--prompt", "Continue.",
+                                     "--structured")
+                    self.assert_fields(self._read_json(self.out / "summary.json"), structured_valid=True,
+                                       mode="resume", schema_mode=mode if mode != "unknown" else "resume",
+                                       schema_file=str(REFERENCES / f"{schema}-output-schema.json"), stall_timeout_s=0)
+
+    def test_facts_omits_free_text_custom_verdict_and_budgets_identifiers(self):
+        schema = self.temp / "verdict.json"
+        schema.write_text(json.dumps({"type": "object", "properties": {"verdict": {"type": "string"}}}))
+        for verdict in ("Free text message, Cookie: session=SYNTHVALUE", "v" * 4000):
+            self.env["TEST_CODEX_LAST_MESSAGE"] = json.dumps({"verdict": verdict})
+            result = self._consult_in_process("--schema", schema, "--stdout-mode", "facts")
+            self.assertEqual(self._read_json(self.out / "summary.json")["model_verdict"], verdict)
+            self.assertNotIn("Free text", result.stdout)
+            self.assertNotIn("SYNTHVALUE", result.stdout)
+            fields = [line for line in result.stdout.splitlines(keepends=True) if line.startswith("model_verdict:")]
+            self.assertEqual(bool(fields), verdict.startswith("v"))
+            preview = result.stdout.partition("--- last_message ---\n")[2].removesuffix("\n")
+            self.assertLessEqual(len(("".join(fields) + preview).encode()), 2048)
+
+    def test_implement_warns_on_incomplete_structured_verdict(self):
+        for verdict in ("blocked", "needs_review"):
+            self.env["TEST_CODEX_LAST_MESSAGE"] = json.dumps({
+                "verdict": verdict, "summary": "Pending", "changes": [], "root_cause_or_design": [],
+                "evidence": [], "verification": [], "risks_and_decisions": [],
+            })
+            result = self._run_single("implement", "--dir", self.corpus, "--prompt", "Edit.", "--structured")
+            self.assert_fields(self._read_json(self.out / "summary.json"), model_verdict=verdict,
+                               status="ok", exit_code=0, structured_valid=True)
+            self.assertIn(f"model_verdict: {verdict}\n", result.stdout)
+            self.assertIn("warning: implementation is incomplete", result.stderr)
+
+    def test_resume_does_not_inherit_full_access_or_extra_roots(self):
+        prior = self.temp / "runs" / "prior" / "summary.json"
+        prior.parent.mkdir(parents=True)
+        prior.write_text(json.dumps({"thread_id": "prior-thread", "sandbox": "danger-full-access",
+                                     "add_dirs": [str(self.temp)]}))
+        for args, expected in (((), "read-only"), (("--sandbox", "danger-full-access"), "danger-full-access")):
+            with self.subTest(sandbox=expected):
+                self.out = self.temp / expected
+                self._run_single("resume", "--id", "prior-thread", "--dir", self.corpus, "--prompt", "Continue.", *args)
+                summary = self._read_json(self.out / "summary.json")
+                self.assertEqual(summary["prior_session"]["summary_json"], str(prior))
+                self.assertEqual(summary["add_dirs"], [])
+                argv = self._read_json(self.out / "codex-argv.json")
+                self.assertEqual(argv[argv.index("-s") + 1], expected)
+
     def test_resume_reusing_output_links_prior_immutable_summary(self):
         self.env.update(TEST_CODEX_EXIT="17", TEST_CODEX_INPUT_TOKENS="123")
         self._consult(exit_code=17)
@@ -767,7 +986,6 @@ class SingleRunnerTests(CodexTestCase):
                 r"from pathlib import Path; assert Path('keep.txt').read_text() == 'after\n'"]
         self._run_wrapper(
             "run_codex.sh", "implement", "--dir", self.corpus, "--prompt", "Update these files.",
-            "--allowed-path", "*.txt", "--allowed-path", "binary.dat",
             "--protected-path", ".codex-orchestrator.json", "--verify-cmd", json.dumps(argv),
             "--verify-timeout", "10", "--verify-isolate-home",
             "--no-clarity-footer", "--max-cmds", "0",
@@ -796,6 +1014,58 @@ class SingleRunnerTests(CodexTestCase):
         for key in ("candidate_tree_oid", "reconstructed_tree_oid"):
             self.assertEqual(verification[key], diff["snapshot_digest"])
 
+    def test_non_git_protection_overrides_weight_exclusions_and_hashes_large_files(self):
+        from codex_orch import non_git
+
+        weights = self.corpus / "weights"
+        weights.mkdir()
+        (weights / "model.pt").write_bytes(b"x" * (600 * 1024))
+        (weights / "data[1].npy").write_bytes(b"\0before")
+        (weights / "ignored.npy").touch()
+        exact = non_git.snapshot_workspace(self.corpus, self.out, exact_protected_paths=["weights/data[1].npy"])
+        self.assertEqual(list(exact), ["weights/data[1].npy"])
+        self._stub_action(r"""
+            with (target / 'weights/model.pt').open('r+b') as stream:
+                stream.seek(-1, 2)
+                stream.write(b'y')
+            (target / 'weights/data[1].npy').write_bytes(b'\0after')
+            (target / 'weights/ignored.npy').write_bytes(b'ignored')
+        """)
+        self._run_single("implement", "--dir", self.corpus, "--prompt", "Check.",
+                         "--protected-path", "weights/*.pt", "--protected-path", "**/data*.npy", exit_code=5)
+        summary = self._read_json(self.out / "summary.json")
+        paths = ["weights/data[1].npy", "weights/model.pt"]
+        self.assertEqual(summary["status"], "protected_path_violation")
+        self.assertEqual(summary["path_policy"]["protected_violations"], paths)
+        self.assert_fields(summary["patch"], modified=paths, changed_files=paths, text_diff_omitted=paths, patch_bytes=0)
+
+    def test_non_git_allowlist_covers_ignored_weights_without_text(self):
+        (self.corpus / "model.npy").write_text("before")
+        self._stub_action("(target / 'model.npy').write_text('edited')")
+        self._run_single("implement", "--dir", self.corpus, "--prompt", "Check.",
+                         "--allowed-path", "src/**", exit_code=5)
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["path_policy"]["allowed_violations"], ["model.npy"])
+        self.assert_fields(summary["patch"], modified=["model.npy"], text_diff_omitted=["model.npy"])
+
+    def test_non_git_protected_descendants_override_ignored_directories(self):
+        from codex_orch import non_git
+
+        for directory in ("checkpoint.pt", "__pycache__"):
+            (self.corpus / directory).mkdir()
+            (self.corpus / directory / "config.json").write_text("before")
+        paths = ["__pycache__/config.json", "checkpoint.pt/config.json"]
+        self.assertEqual(sorted(non_git.snapshot_workspace(self.corpus, self.out, exact_protected_paths=paths)), paths)
+        self._stub_action("""
+            for path in target.glob('*/config.json'):
+                path.write_text('edited')
+        """)
+        self._run_single("implement", "--dir", self.corpus, "--prompt", "Check.",
+                         "--protected-path", "checkpoint.pt/config.json", "--protected-path", "__pycache__/**",
+                         exit_code=5)
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["path_policy"]["protected_violations"], paths)
+
     def test_non_git_policy_and_explicit_preset(self):
         contract = self.corpus / ".codex-orchestrator.json"
         contract.write_text(json.dumps({"verify_commands": {"unit": [sys.executable, "-B", "-c", "print('ran')"]}}))
@@ -822,7 +1092,9 @@ class SingleRunnerTests(CodexTestCase):
         summary = self._read_json(self.out / "summary.json")
         argv = self._read_json(self.out / "codex-argv.json")
         prompt = (self.out / "review_prompt.md").read_text()
-        self.assertEqual((summary["review_engine"], summary["max_cmds"]), ("read-only-exec", 24))
+        self.assertEqual((summary["review_engine"], summary["max_cmds"]), ("read-only-exec", 0))
+        self.assertIn("## Execution Guidance", prompt)
+        self.assertNotIn("DDP", prompt)
         self.assertIn("--skip-git-repo-check", argv)
         self.assertIn("notes.md", prompt)
         self.assertNotIn("git diff", prompt)
@@ -915,6 +1187,19 @@ class SingleRunnerGitTests(CodexGitTestCase):
         self.assertNotIn("B.txt", patch)
         self.assertEqual(Path(summary["attempt_artifacts"]["patch_file"]).read_text(), patch)
 
+    def test_full_access_resume_observes_changes_and_injects_budget_rules(self):
+        self._stub_action("(target / 'A.txt').write_text('resumed edit\\n')\n")
+        self._run_wrapper("run_codex.sh", "resume", "--id", "test-thread", "--dir", self.repo,
+                          "--prompt", "Continue.", "--sandbox", "danger-full-access", "--max-cmds", "5")
+        argv = self._read_json(self.out / "codex-argv.json")
+        self.assertEqual(argv[argv.index("-s") + 1], "danger-full-access")
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["patch"]["changed_files"], ["A.txt"])
+        prompt = (self.out / "effective_prompt.md").read_text()
+        self.assertIn("## Execution Budget", prompt)
+        self.assertIn("task.finish()", prompt)
+        self.assertNotIn("network_access=false", prompt)
+
     def test_only_writable_resume_observes_changes(self):
         args = ("resume", "--id", "test-thread", "--dir", self.repo, "--prompt", "Continue.")
         self._stub_action("(target / 'A.txt').write_text('resumed edit\\n')\n")
@@ -971,6 +1256,13 @@ class SingleRunnerGitTests(CodexGitTestCase):
         self.assertIn("+real source\n", patch)
         self.assertNotIn("runs[1]", patch)
 
+    def test_skipped_observation_does_not_claim_zero_changed_files(self):
+        with mock.patch.object(single_runner.verify, "snapshot_observation_tree", side_effect=TimeoutError):
+            result = self._run_single("implement", "--dir", self.repo, "--prompt", "Update.", real_git=True)
+        self.assertIn("host_changed_files: unknown (Git observation deadline exceeded)", result.stdout)
+        self.assertNotIn("changed_files: 0", result.stdout)
+        self.assertNotIn("patch_file: None", result.stdout)
+
     def test_in_place_observation_skips_oversized_patch_and_removes_previous_alias(self):
         args = ("implement", "--dir", self.repo, "--prompt", "Update files.")
         self._stub_action("(target / 'A.txt').write_text('first edit\\n')\n")
@@ -1010,6 +1302,119 @@ class SingleRunnerGitTests(CodexGitTestCase):
         self.assertNotIn("partial", summary["patch"])
         self.assertEqual((self.out / "changes.patch").read_bytes(), b"")
 
+    def test_git_schema_error_keeps_candidate_and_enforces_policy_without_verifying(self):
+        self.env["TEST_CODEX_LAST_MESSAGE"] = "{}"
+        self._stub_action("(target / 'A.txt').write_text('candidate')")
+        for flags, status, code in (
+            ((), "schema_error", 3), (("--allowed-path", "B.txt"), "scope_violation", 5),
+            (("--protected-path", "A.txt"), "protected_path_violation", 5),
+        ):
+            with self.subTest(status=status):
+                self.out = self.temp / status
+                summary = self._implement("--worktree", "--structured", "--verify-cmd", "false", *flags,
+                                          real_child=False, exit_code=code)
+                self.assert_fields(summary, status=status, exit_code=code, codex_exit_code=0,
+                                   structured_valid=False, worktree_preserved=True)
+                self.assert_fields(summary["patch"], changed_files=["A.txt"], custody_verified=True)
+                self.assertNotIn("proof_of_work", summary)
+                self.assertIn("+candidate", (self.out / "changes.patch").read_text())
+                self.assertIs(summary["path_policy"]["ok"], code == 3)
+                self.assertNotIn("verification", summary)
+
+    def test_terminal_failure_captures_protected_git_edits_without_verifying(self):
+        self._stub_action("""
+            (target / 'A.txt').write_text('partial')
+            print('{"type":"turn.failed","error":{"message":"failed"}}')
+            raise SystemExit(0)
+        """)
+        summary = self._implement("--protected-path", "A.txt", "--verify-cmd", "false", real_child=False, exit_code=1)
+        self.assert_fields(summary, status="error", codex_exit_code=0, terminal_turn_failed=True)
+        self.assert_fields(summary["patch"], changed_files=["A.txt"], custody_verified=True)
+        self.assertEqual(summary["path_policy"]["protected_violations"], ["A.txt"])
+        self.assertIn("+partial", (self.out / "changes.patch").read_text())
+        self.assertNotIn("verification", summary)
+
+    def test_summary_serializes_large_proof_once(self):
+        paths = [f"src/{i:04d}/" + "a" * 60 for i in range(2000)]
+        original = single_runner.verify.export_and_verify_patch
+
+        def export(*args):
+            return {**original(*args), "changed_files": paths}
+
+        with mock.patch.object(single_runner.verify, "export_and_verify_patch", side_effect=export):
+            summary = self._implement("--worktree", real_child=False)
+        self.assertEqual(summary["patch"]["changed_files"], paths)
+        self.assertLess((self.out / "summary.json").stat().st_size, len(json.dumps(paths)) * 1.25)
+
+    def test_git_custody_error_keeps_schema_error_exit_and_records_failure(self):
+        self.env["TEST_CODEX_LAST_MESSAGE"] = "{}"
+        with mock.patch.object(single_runner.verify, "export_and_verify_patch",
+                               side_effect=subprocess.CalledProcessError(1, ["git", "apply"])):
+            summary = self._implement("--worktree", "--structured", real_child=False, exit_code=3)
+        self.assert_fields(summary, status="schema_error", exit_code=3, worktree_preserved=True)
+        self.assertIn("git", summary["verification"]["error"])
+
+    def test_verified_worktree_cleanup_failure_is_a_warning(self):
+        git_checked = single_runner.git_checked
+
+        def reject_cleanup(repo, *args):
+            if args[:2] == ("worktree", "remove"):
+                raise RuntimeError("worker cleanup failed")
+            return git_checked(repo, *args)
+
+        with mock.patch.object(single_runner, "git_checked", side_effect=reject_cleanup):
+            summary = self._implement("--worktree", "--verify-cmd", "true", real_child=False)
+        self.assert_fields(summary, status="ok", exit_code=0, cleanup_warning="worker cleanup failed",
+                           worktree_preserved=True)
+        self.assertIs(summary["verification"]["ok"], True)
+
+    def test_prune_only_failure_does_not_claim_preservation(self):
+        git_checked = single_runner.git_checked
+
+        def reject_prune(repo, *args):
+            if args[:2] == ("worktree", "prune"):
+                raise RuntimeError("prune failed")
+            return git_checked(repo, *args)
+
+        with mock.patch.object(single_runner, "git_checked", side_effect=reject_prune):
+            summary = self._implement("--worktree", real_child=False)
+        self.assert_fields(summary, status="ok", cleanup_warning="prune failed", worktree_preserved=False)
+        self.assertFalse(Path(summary["worktree_dir"]).exists())
+
+    def test_detached_subdir_remaps_sibling_and_ancestor_but_preserves_external(self):
+        src, sibling = self.repo / "src", self.repo / "tests"
+        src.mkdir()
+        sibling.mkdir()
+        (src / "main.py").touch()
+        self._commit_fixture()
+        self._stub_action("""
+            import sys
+            from pathlib import Path
+            roots = [Path(sys.argv[i+1]) for i, arg in enumerate(sys.argv) if arg == '--add-dir']
+            assert roots == [target.parent / 'tests', target.parent, artifacts.parent / 'corpus']
+            (roots[0] / 'new').touch()
+        """)
+        self._run_single("implement", "--dir", src, "--worktree", "--prompt", "Check.",
+                         "--add-dir", sibling, "--add-dir", self.repo, "--add-dir", self.corpus, real_git=True)
+        summary = self._read_json(self.out / "summary.json")
+        self.assertEqual(summary["external_add_dirs"], [str(self.corpus)])
+        self.assertEqual(summary["patch"]["changed_files"], ["tests/new"])
+        self.assertFalse((sibling / "new").exists())
+
+    def test_detached_worker_remaps_internal_add_dir_and_reports_external_dirs(self):
+        internal = self.repo / "empty dir"
+        internal.mkdir()
+        self._stub_action("""
+            import sys
+            added = sys.argv[sys.argv.index('--add-dir') + 1]
+            assert str(target / 'empty dir') == added
+            (target / 'empty dir' / 'new').touch()
+        """)
+        summary = self._implement("--worktree", "--add-dir", internal, "--add-dir", self.corpus, real_child=False)
+        self.assertEqual(summary["external_add_dirs"], [str(self.corpus)])
+        self.assertEqual(summary["patch"]["changed_files"], ["empty dir/new"])
+        self.assertFalse((internal / "new").exists())
+
     def test_run_codex_allows_self_hosting_with_worktree_flag(self):
         # Run from a committed copy so the test creates worktrees only in its own Git repository.
         scripts = self.repo / SCRIPTS.relative_to(ROOT)
@@ -1030,6 +1435,13 @@ class SingleRunnerGitTests(CodexGitTestCase):
         self.assertIs(summary["worktree_preserved"], False)
         self.assertIs(summary["patch"]["custody_verified"], True)
         self.assertEqual(summary["patch"]["basis"], "base_oid")
+
+    def test_review_rejects_bad_refs_and_keeps_native_engine_with_command_budget(self):
+        for flag in ("--base", "--commit"):
+            self._run_single("review", "--dir", self.repo, flag, "nonexistent", real_git=True,
+                             exit_code=2, error=f"invalid {flag}")
+        self._run_single("review", "--dir", self.repo, "--base", "HEAD", "--max-cmds", "5", real_git=True)
+        self.assert_fields(self._read_json(self.out / "summary.json"), review_engine="native-review", max_cmds=5)
 
     def test_run_codex_review_image_selects_read_only_exec(self):
         image = self._image()
@@ -1063,7 +1475,8 @@ class SingleRunnerGitTests(CodexGitTestCase):
         self.assertNotIn("## Output Clarity Contract", prompt)
         self.assertIn("Honor applicable repository and project instructions (AGENTS.md) unless the user "
                       "or task spec explicitly overrides them.", prompt)
-        self.assertIn("You MUST NOT read ~/.codex/skills/*.", prompt)
+        self.assertIn("Avoid unrelated skill discovery under ~/.codex/skills/* or ~/.agents/skills/* "
+                      "unless explicitly required by the task or applicable repository instructions.", prompt)
         self.assertNotIn("overrides repository AGENTS.md", prompt)
 
         self.out = self.temp / "invalid-review"
@@ -1106,6 +1519,7 @@ class SingleRunnerGitTests(CodexGitTestCase):
         self.assertIn("Run repository-wide inspection from", prompt)
         snapshot = prompt.split("Compact Git snapshot\n\n")[1].split("\n## Instruction Precedence")[0]
         self.assertLessEqual(len(snapshot.splitlines()), 80)
+        self.assertIn("[snapshot truncated: showing 79 of 176 entries", snapshot)
         self.assertIn("    ?? untracked.txt\n", snapshot)
         self.assertIn("    A.txt\n", snapshot)
         self.assertNotIn("ignored/secret.txt", snapshot)
@@ -1144,6 +1558,17 @@ class SingleRunnerGitTests(CodexGitTestCase):
         patch_file = Path(patch["patch_file"])
         self.assertEqual(patch_file.name, "changes.patch")
         self._git(self.repo, "apply", "--check", patch_file)
+
+    def test_incomplete_verdict_with_preserved_patch_has_no_apply_hint(self):
+        schema = self.temp / "verdict.json"
+        schema.write_text(json.dumps({"type": "object", "properties": {"verdict": {"type": "string"}}}))
+        self._stub_action("(target / 'A.txt').write_text('candidate')")
+        for verdict in ("blocked", "needs_review"):
+            self.env["TEST_CODEX_LAST_MESSAGE"] = json.dumps({"verdict": verdict})
+            result = self._run_single("implement", "--dir", self.repo, "--prompt", "Update.",
+                                      "--worktree", "--keep-worktree", "--schema", schema, real_git=True)
+            self.addCleanup(self._remove_worker, Path(self._read_json(self.out / "summary.json")["worktree_dir"]))
+            self.assertNotIn("Apply the patch", result.stdout)
 
     def test_implement_keep_worktree_prints_shell_quoted_patch_hint(self):
         self.out = self.temp / "artifact path"

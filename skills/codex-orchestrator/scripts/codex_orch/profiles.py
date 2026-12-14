@@ -20,7 +20,6 @@ DEFAULT_CONTEXT_HANDOFF: dict = {
         "read_file_rearm_delta": 8,
         "read_file_min_tokens": 45000,
         "read_file_min_ratio": 0.12,
-        "read_spike_tokens": 25000,
     },
     "soft_ratio": 0.45,
     "soft_cap_tokens": 240000,
@@ -119,7 +118,7 @@ def _validate_context_handoff(config: object) -> None:
             raise ValueError("context_handoff.noise_nudge.enabled must be a boolean")
         for key in ("remote_cmd_threshold", "remote_streak_threshold", "read_file_threshold",
                     "read_file_rearm_delta", "read_file_min_tokens", "read_spike_tokens"):
-            if not _positive_int(noise.get(key)):
+            if key in noise and not _positive_int(noise[key]):
                 raise ValueError(f"context_handoff.noise_nudge.{key} must be a positive integer")
 
         ratio = noise["read_file_min_ratio"]
@@ -183,11 +182,12 @@ def _validate_profiles(profiles: dict) -> None:
                     or any(value not in values for value in mapping.values())):
                 raise ValueError(f"invalid defaults.{key}")
 
-    if "timeout_by_mode" in defaults:
-        timeouts = defaults["timeout_by_mode"]
-        if (not isinstance(timeouts, dict) or not timeouts.keys() <= modes | {"default"}
-                or any(type(value) is not int or value < 0 for value in timeouts.values())):
-            raise ValueError("invalid defaults.timeout_by_mode")
+    for timeout_key in ("timeout_by_mode", "stall_timeout_by_mode"):
+        if timeout_key in defaults:
+            timeouts = defaults[timeout_key]
+            if (not isinstance(timeouts, dict) or not timeouts.keys() <= modes | {"default"}
+                    or any(type(value) is not int or value < 0 for value in timeouts.values())):
+                raise ValueError(f"invalid defaults.{timeout_key}")
 
     models_by_mode = defaults["model_by_mode"]
     budgets = defaults["max_cmds_by_mode"]
@@ -384,6 +384,11 @@ def default_stdout_mode(profiles: dict, *, mode: str) -> str:
 
 def default_timeout(profiles: dict, *, mode: str) -> int:
     mapping = profiles["defaults"].get("timeout_by_mode", {})
+    return mapping.get(mode, mapping.get("default", 0))
+
+
+def default_stall_timeout(profiles: dict, *, mode: str) -> int:
+    mapping = profiles["defaults"].get("stall_timeout_by_mode", {})
     return mapping.get(mode, mapping.get("default", 0))
 
 

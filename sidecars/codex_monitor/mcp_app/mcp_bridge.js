@@ -2,7 +2,7 @@
 
 (() => {
   const { App, applyDocumentTheme, applyHostStyleVariables } = window.CodexMonitorMcpSdk;
-  const app = new App({ name: "Codex Monitor", version: "4.5.0" }, {}, { autoResize: false });
+  const app = new App({ name: "Codex Monitor", version: "4.6.0" }, {}, { autoResize: false });
   const tokens = {
     "--color-background-primary": "--background",
     "--color-background-secondary": "--card",

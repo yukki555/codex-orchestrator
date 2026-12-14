@@ -266,7 +266,7 @@ def _pre_invocation(
             )
         state.update(post_handoff_turn_active=False, post_handoff_reminded=False)
 
-    handoff_enabled = effective_mode != "off" and not suppress_handoff
+    handoff_enabled = effective_mode != "off" and not suppress_handoff and not state.get("pending_handoff")
     if state.get("checkpoint_epoch") != epoch:
         state.pop("read_noise_l1_reads", None)
         if handoff_enabled:
@@ -317,7 +317,9 @@ def _pre_invocation(
         state["read_noise_l1_reads"] = telemetry.read_file_count
     elif (
         has_research and "post_research_read_noise" not in fired_nudges
-        and telemetry.reads_since_last_research >= 4
+        and telemetry.reads_since_last_research >= 6
+        and (assessment.active_tokens >= read_min_tokens or telemetry.read_file_est_bytes >= 32_768
+             or telemetry.read_file_duplicate_count >= 2)
     ):
         nudge = "post_research_read_noise"
     elif (
@@ -347,7 +349,8 @@ def evaluate_context_hook(
             return {}
         raw_user = payload.get("lastUserInput")
         last_user = raw_user if isinstance(raw_user, str) else ""
-        skip_handoff = bool(last_user and SKIP_HANDOFF_RE.search(last_user))
+        is_slash_cmd = last_user.lstrip().lower().startswith(("/compact", "/handoff"))
+        suppress_handoff = is_slash_cmd or bool(SKIP_HANDOFF_RE.search(last_user))
 
         environ = os.environ if environ is None else environ
         if profiles is None:
@@ -358,7 +361,7 @@ def evaluate_context_hook(
         if event == "PreInvocation" and cfg["mode_explicit"] and cfg["mode"] == "off" and not noise_enabled:
             return {}
         if event == "Stop" and (
-            skip_handoff or (cfg["mode_explicit"] and cfg["mode"] != "auto")
+            suppress_handoff or (cfg["mode_explicit"] and cfg["mode"] != "auto")
             or payload.get("terminationReason") != "NO_TOOL_CALL"
             or payload.get("fullyIdle") is not True
             or payload.get("continuationActive") is not False
@@ -377,8 +380,6 @@ def evaluate_context_hook(
 
         telemetry = read_conversation_telemetry(transcript_path, cid, environ=environ)
         offline_child = telemetry.is_subagent or _payload_marks_child(payload, cid)
-        is_slash_cmd = last_user.lstrip().lower().startswith(("/compact", "/handoff"))
-        suppress_handoff = skip_handoff or is_slash_cmd
         suppress_noise = bool(last_user and SKIP_NOISE_NUDGE_RE.search(last_user)) or is_slash_cmd
         needs_lookup = bool(environ.get("ANTIGRAVITY_LS_ADDRESS") and environ.get("ANTIGRAVITY_CSRF_TOKEN"))
         lookup = {}

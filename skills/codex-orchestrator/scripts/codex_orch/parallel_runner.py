@@ -18,14 +18,16 @@ import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
+from glob import has_magic
 from pathlib import Path
 from threading import Lock
 from typing import NamedTuple
 
 from . import process_identity, profiles, supervisor, verify
-from .env import ensure_private_dir
+from .env import ensure_private_dir, redact_secrets
 from .schema_check import preflight_schema
 from .supervisor import _read_darwin_process_info
+from .verify import translate_worktree_dir as translate
 
 MODES = ("consult", "implement", "review", "research", "critique", "analyze")
 SPEEDS = ("default", "fast", "ultrafast", "inherit")
@@ -52,7 +54,7 @@ MANIFEST_HELP = """Manifest schema
   model, effort, speed, verbosity
                 String overrides for the corresponding worker flags.
   timeout, stall_timeout
-                Positive integer seconds.
+                Non-negative integer seconds (0 disables the timeout, subject to contract limits).
   stdout_mode   auto, compact, facts or full. Defaults to the worker mode profile.
   max_cmds      Non-negative integer. Zero disables the worker command budget.
   add_dirs      Array of directory paths appended to CLI --add-dir values.
@@ -128,9 +130,9 @@ def usage():
     parser.add_argument("--image", type=argument_path(readable_file), action="append", default=[],
                         metavar="FILE", help="attach an image to each worker prompt (repeatable)")
     parser.add_argument("--timeout", type=integer, metavar="SECONDS",
-                        help="worker timeout in seconds (0 uses the worker mode default)")
-    parser.add_argument("--stall-timeout", type=lambda value: integer(value, positive=True),
-                        metavar="SECONDS", help="worker inactivity timeout in seconds")
+                        help="worker timeout in seconds (0 disables, subject to contract limits)")
+    parser.add_argument("--stall-timeout", type=integer,
+                        metavar="SECONDS", help="worker inactivity timeout in seconds (0 disables)")
     parser.add_argument("--stdout-mode", choices=STDOUT_MODES,
                         help="worker output preview mode (defaults by worker mode)")
     parser.add_argument("--max-cmds", type=integer, metavar="N",
@@ -160,10 +162,10 @@ def usage():
                            help="run directly in each task directory (implement defaults to "
                                 "managed worktrees in Git repositories with a valid HEAD)")
     parser.add_argument("--allow-shared-non-git", action="store_true",
-                        help="allow concurrent implement tasks without Git worktrees")
+                        help="allow concurrent non-Git implementations with disjoint writable directories")
     parser.add_argument("--keep-worktrees", action="store_true",
                         help="preserve successful worktrees as well as failed worktrees")
-    parser.add_argument("--dirty-policy", choices=("fail", "head"), default="fail",
+    parser.add_argument("--dirty-policy", choices=("fail", "head"), default=None,
                         help="refuse dirty checkouts or explicitly use clean HEAD for managed worktrees")
     parser.add_argument("--profiles-file", type=argument_path(readable_file), metavar="FILE",
                         help="forward a custom profiles file to every worker")
@@ -253,6 +255,21 @@ def task_entries(options):
     return entries, None
 
 
+def _ownership_paths(plan):
+    contract, task = plan.contract_allowed, plan.extra_allowed
+    if not contract or "**" in contract:
+        return task or contract
+    if not task or "**" in task or set(contract).issubset(task):
+        return contract
+    if set(task).issubset(contract):
+        return task
+    for paths, patterns in ((contract, task), (task, contract)):
+        if not any(map(has_magic, paths)):
+            return [path for path in paths if any(verify.match_repo_glob(path, p) for p in patterns)] or ["(none)"]
+    # Neither set of globs alone describes the intersection.
+    return [f"({', '.join(contract)}) AND ({', '.join(task)})"]
+
+
 def prepare_tasks(options, out_dir, verify_requested):
     config = profiles.load_profiles(options.profiles_file)
     entries, parent = task_entries(options)
@@ -267,6 +284,8 @@ def prepare_tasks(options, out_dir, verify_requested):
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("each manifest task must be an object")
+        if "depends_on" in entry:
+            raise ValueError("depends_on is not supported by run_codex_parallel.sh; run dependent stages sequentially")
         name = entry.get("name")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
             raise ValueError(f"invalid task name: {name!r}")
@@ -307,7 +326,7 @@ def prepare_tasks(options, out_dir, verify_requested):
                 overrides["stdout_mode"] not in config.get("valid_stdout_modes", STDOUT_MODES)
             ):
                 raise ValueError(f"invalid stdout_mode: {overrides['stdout_mode']!r}")
-            for key, minimum in (("timeout", 0), ("stall_timeout", 1), ("max_cmds", 0)):
+            for key, minimum in (("timeout", 0), ("stall_timeout", 0), ("max_cmds", 0)):
                 if key in entry and (type(entry[key]) is not int or entry[key] < minimum):
                     raise ValueError(f"{key} must be an integer >= {minimum}")
             flags = {key: getattr(options, key) for key in BOOLEAN_FLAGS}
@@ -364,7 +383,7 @@ def prepare_tasks(options, out_dir, verify_requested):
                 verify_preset=options.verify_preset if root is not None else None,
                 verify_timeout_s=options.verify_timeout, extra_allowed=extra_allowed,
                 extra_protected=extra_protected,
-                dirty_policy="head" if options.dirty_policy == "head" else None,
+                dirty_policy=options.dirty_policy or contracts[group][0].get("dirty_policy", "fail"),
                 isolate_home=isolate_home,
             )
             if isolation == "managed-worktree" and dirty and plan.dirty_policy != "head":
@@ -378,7 +397,6 @@ def prepare_tasks(options, out_dir, verify_requested):
                 )
             if verify_requested and root is not None:
                 verification_commands.setdefault(group, plan)
-            allowed = entry.get("allowed_paths", plan.contract_allowed)
             if isolation != "managed-worktree" and (
                 (mode == "implement" and (verify_requested or options.contract is not None
                                           or plan.contract_allowed or plan.protected_paths))
@@ -392,7 +410,7 @@ def prepare_tasks(options, out_dir, verify_requested):
             "name": name, "mode": mode, "spec": spec, "dir": target, "out_dir": out_dir / name,
             "overrides": overrides, "flags": flags, "add_dirs": add_dirs, "configs": configs,
             "images": images, "schema": task_schema,
-            "allowed_paths": allowed, "protected_paths": plan.protected_paths, "verification_plan": plan,
+            "allowed_paths": _ownership_paths(plan), "protected_paths": plan.protected_paths, "verification_plan": plan,
             "declares_paths": "allowed_paths" in entry or "protected_paths" in entry,
             "profiles_file": options.profiles_file,
             "contract": options.contract if mode == "implement" else None,
@@ -406,6 +424,22 @@ def prepare_tasks(options, out_dir, verify_requested):
     if non_git_writes >= 2 and options.max_parallel > 1 and not options.allow_shared_non_git:
         raise ValueError("multiple non-Git implement tasks require --allow-shared-non-git, "
                          "a single implement task, or serial execution with --max-parallel 1")
+    if options.max_parallel > 1:
+        writable = []
+        for task in tasks:
+            if task["mode"] != "implement":
+                continue
+            roots = list(map(Path, task["external_add_dirs"]))
+            if task["isolation"] == "managed-worktree":
+                roots.append((out_dir / "_worktrees" / task["name"]).resolve())
+            else:
+                roots.append(task["dir"])
+            for path in roots:
+                for other, owner in writable:
+                    if path.is_relative_to(other) or other.is_relative_to(path):
+                        raise ValueError(f"tasks {owner!r} and {task['name']!r} share overlapping writable "
+                                         f"directories (--dir, --add-dir or worktree): {other} and {path}")
+            writable.extend((path, task["name"]) for path in roots)
     if verify_requested and not any(task["isolation"] == "managed-worktree" for task in tasks):
         raise ValueError("combined verification requires at least one managed Git worktree")
     return tasks, verification_commands
@@ -430,8 +464,6 @@ def ownership_table(tasks, options):
         allowed = cell(task["allowed_paths"], "(unspecified)")
         protected = cell(task["protected_paths"], "(none)")
         lines.append(f"| {task['name']} | {allowed} | {protected} |")
-    lines.extend(["", "Edit only within your scope and never edit sibling-owned paths."])
-
     source_specs = {task["spec"] for task in tasks if task["spec"] is not None}
     for task in tasks:
         if task["spec"] is not None:
@@ -454,22 +486,10 @@ def remove_worktree(root, path, lock, *, registered=True):
         return
     with lock:
         git(root, "worktree", "remove", "--force", str(path))
-        git(root, "worktree", "prune")
-
-
-def translate(path, root, worktree):
-    try:
-        relative = path.relative_to(root)
-    except ValueError:
-        return path
-    mapped = worktree / relative
-    try:
-        mapped.resolve().relative_to(worktree.resolve())
-    except ValueError as exc:
-        raise ValueError(f"directory resolves outside the worktree: {mapped}") from exc
-    # A directory in the original checkout may contain only untracked files.
-    mapped.mkdir(parents=True, exist_ok=True)
-    return mapped
+        try:
+            git(root, "worktree", "prune")
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            return redact_secrets(error_text(exc))
 
 
 def worker_command(run_codex, task, invocation_id):
@@ -493,7 +513,7 @@ def worker_command(run_codex, task, invocation_id):
         cmd.extend(["--contract", str(task["contract"])])
     for key, flag in OVERRIDES.items():
         value = task["overrides"][key]
-        if value is not None and (key != "timeout" or value != 0):
+        if value is not None:
             cmd.extend([flag, str(value)])
     cmd.extend("--" + key.replace("_", "-") for key, enabled in task["flags"].items() if enabled)
     if task["schema"] is not None:
@@ -644,7 +664,7 @@ class ParallelCancellation:
             with suppress(OSError):
                 os.write(self._write_fd, b"\0")
 
-    def start_wrapper(self, cmd, stdout, stderr, task_out):
+    def start_wrapper(self, cmd, stdout, stderr, task_out, *, parent_custody=False):
         with self._lock:
             if self.signum is not None:
                 return None
@@ -652,6 +672,9 @@ class ParallelCancellation:
             os.close(fd)
             self._stack.callback(Path(registry).unlink, missing_ok=True)
             env = {**os.environ, supervisor.PROCESS_REGISTRY_ENV: registry}
+            env.pop("CODEX_ORCH_PARENT_CUSTODY", None)
+            if parent_custody:
+                env["CODEX_ORCH_PARENT_CUSTODY"] = "1"
             if self.signum is not None:
                 return None
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
@@ -930,11 +953,16 @@ def run_one(task, run_codex, options, table, cancellation):
         previous_summary = fingerprint(summary_file)
         with stdout_log.open("wb") as stdout, stderr_log.open("wb") as stderr:
             if "effective_spec" in task:
-                atomic_write(task["effective_spec"], task["spec"].read_bytes() + table)
+                body = task["spec"].read_bytes() + table
+                if task["mode"] == "implement":
+                    body += b"\nEdit only within your scope and never edit sibling-owned paths.\n"
+                atomic_write(task["effective_spec"], body)
             if task["setup_error"]:
                 raise ValueError(task["setup_error"])
             cmd = worker_command(run_codex, task, invocation_id)
-            proc = cancellation.start_wrapper(cmd, stdout, stderr, task_out)
+            proc = cancellation.start_wrapper(
+                cmd, stdout, stderr, task_out, parent_custody=task["mode"] == "implement" and worktree is not None,
+            )
             if proc is None:
                 return cancelled_task(task, cancellation.signum)
             returncode = cancellation.wait_wrapper(proc)
@@ -997,13 +1025,18 @@ def run_one(task, run_codex, options, table, cancellation):
 
             if (returncode == 0 and not errors and custody_verified and not options.keep_worktrees
                     and cancellation.signum is None):
-                remove_worktree(task["git_root"], worktree, task["lock"], registered=True)
-                worktree = None
+                try:
+                    warning = remove_worktree(task["git_root"], worktree, task["lock"], registered=True)
+                except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+                    warning = redact_secrets(error_text(exc))
+                if warning:
+                    data["cleanup_warning"] = warning
         except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-            errors.append(f"Worktree patch custody or cleanup: {error_text(exc)}")
+            errors.append(f"Worktree patch custody: {error_text(exc)}")
 
     if errors and returncode == 0:
         returncode = 1
+    preserved = worktree is not None and worktree.exists()
     status = data.get("status")
     if errors and (len(errors) != worker_error_count or status not in (
         "paused_quota", "timeout", "stall_timeout", "schema_error", "cancelled",
@@ -1039,7 +1072,8 @@ def run_one(task, run_codex, options, table, cancellation):
         "changed_files": changed_files,
         "patch_file": patch_file,
         "patch_bytes": patch_bytes,
-        "worktree_dir": str(worktree) if worktree is not None else None,
+        "worktree_dir": str(worktree) if preserved else None,
+        "worktree_preserved": preserved,
         "base_dirty_warning": task["base_dirty_warning"],
     })
     if policies:
@@ -1074,7 +1108,9 @@ def check_base_reconstruction(root, base_oid, lock, patches, worktrees, errors, 
     finally:
         if created:
             try:
-                remove_worktree(root, worktree, lock, registered=True)
+                warning = remove_worktree(root, worktree, lock, registered=True)
+                if warning:
+                    print(f"Warning: git worktree prune: {warning}", file=sys.stderr)
                 verify_parent.rmdir()
             except (OSError, subprocess.CalledProcessError) as exc:
                 errors.append(f"Verify worktree cleanup: {error_text(exc)}")
@@ -1095,7 +1131,6 @@ def check_merges(groups, worktrees, *, snapshot=False):
         lock = group[0][0]["lock"]
         patches = [result["patch_file"] for _, result in group if result["patch_bytes"] > 0]
         counts = Counter(path for _, result in group for path in set(result["changed_files"]))
-        apply = ["git", "-C", str(root), "apply", *patches]
         errors = []
         target_apply_ok = True
         if patches:
@@ -1117,7 +1152,7 @@ def check_merges(groups, worktrees, *, snapshot=False):
             "ok": base_reconstruct_ok and target_apply_ok,
             "overlapping_files": sorted(path for path, count in counts.items() if count >= 2),
             "patches": patches,
-            "apply_command": " ".join(shlex.quote(arg) for arg in apply) if patches else "",
+            "apply_command": None,
             "error": "\n".join(errors),
         })
     return checks, trees
@@ -1254,7 +1289,6 @@ def run_parallel(run_codex, options, parser, cancellation):
         "mode": options.mode,
         "max_parallel": options.max_parallel,
         "task_count": len(results),
-        "wall_duration_s": round(time.monotonic() - start, 3),
         "sum_worker_duration_s": round(sum(float(result["duration_s"] or 0) for result in results), 3),
         "merge_ok": merge_ok,
         "merge_check": checks,
@@ -1275,12 +1309,24 @@ def run_parallel(run_codex, options, parser, cancellation):
         summary.update(verification_ok=ok, verification=records)
         if ok is False:
             summary["status"], exit_code = "verification_failed", 6
+    ready = (exit_code == 0 and bool(merge_ok) and (not verify_requested or summary.get("verification_ok") is True)
+             and all(result.get("model_verdict") not in ("blocked", "needs_review")
+                     and (task["isolation"] != "managed-worktree" or result.get("custody_verified"))
+                     for task, result in zip(tasks, results))
+             and not any(check["overlapping_files"] for check in checks)
+             and any(check["patches"] for check in checks))
+    summary["ready_to_apply"] = ready
+    if ready:
+        for check in checks:
+            if check["patches"]:
+                check["apply_command"] = shlex.join(["git", "-C", check["git_root"], "apply", *check["patches"]])
+    summary["wall_duration_s"] = round(time.monotonic() - start, 3)
     summary_path = out_dir / "parallel-summary.json"
     while True:
         signum = cancellation.signum
         if signum is not None:
             cancellation.terminate()
-            summary.update(status="cancelled", signal=signum, merge_ok=None, merge_check=[])
+            summary.update(status="cancelled", signal=signum, merge_ok=None, merge_check=[], ready_to_apply=False)
             if cancellation.uncleaned_descendants:
                 summary.update(cleanup_incomplete=True, uncleaned_descendants=cancellation.uncleaned_descendants)
             summary.pop("verification_ok", None)

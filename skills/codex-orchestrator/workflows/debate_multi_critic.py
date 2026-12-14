@@ -2,58 +2,31 @@
 
 import json
 import shlex
+import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 
-CRITIC_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "verdict": {"type": "string", "enum": ["sound", "needs_revision", "flawed", "blocked"]},
-        "status": {"type": "string"},
-        "summary": {"type": "string"},
-        "challenges": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "severity": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
-                    "target_claim": {"type": "string"},
-                    "flaw_type": {"type": "string"},
-                    "counter_argument": {"type": "string"},
-                    "evidence_or_location": {"type": "string"},
-                    "suggested_fix": {"type": "string"},
-                },
-                "required": [
-                    "severity", "target_claim", "flaw_type", "counter_argument",
-                    "evidence_or_location", "suggested_fix",
-                ],
-            },
-        },
-    },
-    "required": ["verdict", "status", "summary", "challenges"],
-}
+runner = (Path(globals()["__file__"]).resolve().parents[1] / "scripts" / "run_codex.sh"
+          if "__file__" in globals() else None)
+if runner is None or not runner.is_file():
+    runner = (Path.home() / ".gemini/config/plugins/codex-orchestrator"
+              / "skills/codex-orchestrator/scripts/run_codex.sh")
 
 
-def normalize_result(result, schema, *list_fields):
-    if (isinstance(result, dict)
-            and result.get("verdict") in schema["properties"]["verdict"]["enum"]
-            and isinstance(result.get("status"), str) and isinstance(result.get("summary"), str)
-            and all(isinstance(result.get(field), list) for field in list_fields)):
-        return result
-    return {
-        "verdict": "blocked", "status": "error", "summary": "The agent returned malformed output.",
-        **{field: [] for field in list_fields},
-    }
+sys.path.insert(0, str(runner.parent))
+try:
+    from codex_orch.workflow_results import normalize_result, worker_schema
+finally:
+    sys.path.pop(0)
+
+
+CRITIC_SCHEMA = worker_schema("critique")
 
 
 async def main():
     timeout = args.get("timeout")
     timeout_args = ["--timeout", str(timeout)] if timeout is not None else []
-    runner = (Path(globals()["__file__"]).resolve().parents[1] / "scripts" / "run_codex.sh"
-              if "__file__" in globals() else None)
-    if runner is None or not runner.is_file():
-        runner = (Path.home() / ".gemini/config/plugins/codex-orchestrator"
-                  / "skills/codex-orchestrator/scripts/run_codex.sh")
     proposal_path = args["proposal_path"]
     target_dir = args["target_dir"]
     out_dir = args["out_dir"].rstrip("/")
@@ -61,10 +34,22 @@ async def main():
         "systems-reliability", "correctness-edge-cases", "cost-simplicity",
     ])
 
+    restrictions = []
+    for key in ("restrictions", "constraints"):
+        value = args.get(key) or ()
+        if isinstance(value, Mapping):
+            value = (f"{name}: {entry}" for name, entry in value.items())
+        elif isinstance(value, str):
+            value = (value,)
+        lines = (str(entry) for entry in value if entry is not None)
+        restrictions.extend(line for line in lines if line.strip())
+    parent_restrictions = "\n".join(restrictions)
+
     async def critique(item):
         idx, perspective = item
         worker_dir = f"{out_dir}/critic-{idx:03d}"
         spec_path = f"{worker_dir}/spec.md"
+        parent = f"\n\n## Parent Restrictions\n{parent_restrictions}" if parent_restrictions else ""
         command = shlex.join([
             str(runner), "critique", "--structured", "--ephemeral", "--dir", target_dir,
             "--spec", spec_path, "--out-dir", worker_dir, *timeout_args,
@@ -75,11 +60,7 @@ async def main():
                 f"Read the proposal at {proposal_path!r} and critique it independently from "
                 f"the {perspective!r} perspective. Inspect supporting evidence in the target directory. "
                 "Give each challenge a severity, target claim, counterargument, precise evidence "
-                "location, and suggested fix. Use P0 for blockers and P1 for major issues.\n\n"
-                "## Output Clarity Contract\n"
-                "Write complete, self-contained sentences with exact evidence anchors. Omit internal "
-                "shorthand, step codes, and telegraphic fragments. Disclose gaps, skipped checks, "
-                "unverified assumptions, and blockers.\n\n"
+                f"location, and suggested fix. Use P0 for blockers and P1 for major issues.{parent}\n\n"
                 "Use the installed codex-orchestrator scripts/run_codex.sh for this command:\n"
                 f"{command}\n"
                 "Keep the proposal and target read-only and write only to the assigned artifact "
@@ -94,7 +75,7 @@ async def main():
             type_name="codex-worker",
         )
 
-        return normalize_result(result, CRITIC_SCHEMA, "challenges")
+        return normalize_result(result, CRITIC_SCHEMA)
 
     phase("Critique proposal in parallel")
     results = await parallel(list(enumerate(perspectives, start=1)), critique)
@@ -102,8 +83,9 @@ async def main():
         {**challenge, "perspective": perspective}
         for severity in ("P0", "P1")
         for perspective, result in zip(perspectives, results)
+        if result["status"] == "ok"
         for challenge in result["challenges"]
-        if isinstance(challenge, dict) and challenge.get("severity") == severity
+        if challenge["severity"] == severity
     ]
     log(json.dumps({
         "prioritized_challenges": prioritized,

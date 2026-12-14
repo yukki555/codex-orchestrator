@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "CodexOrchestratorAnalysisEvidence",
-  "description": "Use complete, self-contained sentences for prose and preserve exact file:line or source_id anchors, symbols, commands, and measured numbers. Omit internal codes, working shorthand, and invented labels. Explicitly disclose skipped checks, unverified claims, and unresolved blockers.",
+  "description": "Use self-contained prose. Preserve exact file:line or source_id anchors, symbols, commands, measurements, and units. Disclose skipped checks, unverified assumptions, and unresolved blockers.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -25,7 +25,7 @@
     },
     "summary": {
       "type": "string",
-      "description": "State the outcome and its evidence in self-contained sentences. Identify skipped checks and unresolved uncertainty."
+      "description": "State the outcome, supporting evidence, and remaining uncertainty."
     },
     "key_metrics": {
       "type": "array",
@@ -41,19 +41,19 @@
         "properties": {
           "metric": {
             "type": "string",
-            "description": "Give the measured metric’s name and unit, expanding any source-specific abbreviation needed to identify it."
+            "description": "Name the metric and unit. Expand source-specific abbreviations."
           },
           "value": {
             "type": "string",
-            "description": "Record the exact measured value with its unit or state explicitly that the value is unverified."
+            "description": "Give the exact measured value with units or mark it unverified."
           },
           "source_location": {
             "type": "string",
-            "description": "Give the exact file:line, log record, or source_id anchor where the measurement appears."
+            "description": "Cite the exact file:line, log record, or source_id for the measurement."
           },
           "notes": {
             "type": "string",
-            "description": "Explain the measurement conditions, limitations, or missing evidence in complete sentences."
+            "description": "Explain measurement conditions, limitations, or missing evidence."
           }
         }
       }
@@ -73,7 +73,7 @@
         "properties": {
           "dimension": {
             "type": "string",
-            "description": "Name the dimension being evaluated in plain technical language without an internal label."
+            "description": "Name the dimension under comparison."
           },
           "status": {
             "type": "string",
@@ -85,15 +85,15 @@
           },
           "expected": {
             "type": "string",
-            "description": "Describe the expected behavior or value and its conditions in a complete sentence."
+            "description": "Give the expected behavior or value and its conditions."
           },
           "observed": {
             "type": "string",
-            "description": "State what was actually observed in a complete sentence, including any missing or unverified measurement."
+            "description": "Report observations and flag missing or unverified measurements."
           },
           "evidence_location": {
             "type": "string",
-            "description": "Give an exact file:line, log record, or source_id anchor. State explicitly when evidence is unavailable."
+            "description": "Cite the exact file:line, log record, or source_id, or flag missing evidence."
           }
         }
       }
@@ -112,7 +112,7 @@
         "properties": {
           "finding": {
             "type": "string",
-            "description": "Describe the observed anomaly and its scope in a self-contained sentence."
+            "description": "Describe the observed anomaly and its scope."
           },
           "severity": {
             "type": "string",
@@ -125,11 +125,11 @@
           },
           "evidence_location": {
             "type": "string",
-            "description": "Give an exact file:line, log record, or source_id anchor. State explicitly when evidence is unavailable."
+            "description": "Cite the exact file:line, log record, or source_id, or flag missing evidence."
           },
           "explanation": {
             "type": "string",
-            "description": "Explain the causal evidence and any unverified inference in complete sentences."
+            "description": "Distinguish causal evidence from unverified inference."
           }
         }
       }
@@ -147,14 +147,14 @@
         "properties": {
           "command": {
             "type": "string",
-            "description": "Record the exact command that ran, including arguments. Report skipped commands in the field for gaps instead of inventing a run."
+            "description": "Record the exact command and arguments run. Report skipped checks in next_experiments."
           },
           "exit_code": {
             "type": "integer"
           },
           "key_output": {
             "type": "string",
-            "description": "State the observed result in a complete sentence, preserving exact measurements or relevant output excerpts."
+            "description": "Preserve relevant output excerpts and exact measurements with units."
           }
         }
       }
@@ -163,7 +163,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "description": "Specify a concrete experiment and what it would verify in a self-contained sentence."
+        "description": "Specify an experiment or skipped check and what it would verify."
       }
     }
   }

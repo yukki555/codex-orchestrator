@@ -1,5 +1,6 @@
 """Exercise host verification and test-driven implementation gates."""
 
+import io
 import json
 import os
 import signal
@@ -277,7 +278,9 @@ class AppTests(unittest.TestCase):
         prompt = (self.out / "effective_prompt.md").read_text()
         self.assertIn("## Protected Paths", prompt)
         self.assertNotIn("## Protected Test Paths", prompt)
-        self.assertCountEqual([line for line in prompt.splitlines() if line.startswith("- ")],
+        paths, sandbox = prompt.split("## Protected Paths\n")[1].split("## Sandbox Rules\n")
+        self.assertIn("network_access=false", sandbox)
+        self.assertCountEqual([line for line in paths.splitlines() if line.startswith("- ")],
                               ['- "tests/**"', '- "notes/*.txt"', '- "A.txt"'])
 
     def test_tdd_protects_frozen_overlay_path_with_brackets(self):
@@ -306,11 +309,41 @@ class AppTests(unittest.TestCase):
                                                    protected_test_paths=[frozen_file, "tests/test_app.py"])
                 prompt = (self.out / "effective_prompt.md").read_text()
                 tests, general = prompt.split("## Protected Paths\n")
+                general, sandbox = general.split("## Sandbox Rules\n")
+                self.assertIn("network_access=false", sandbox)
                 self.assertIn("## Protected Test Paths\n", tests)
                 self.assertEqual([line for line in tests.splitlines() if line.startswith("- ")],
                                  [f'- "{frozen_file}"', '- "tests/test_app.py"'])
                 self.assertEqual([line for line in general.splitlines() if line.startswith("- ")],
                                  ['- "notes/*.txt"', '- "A.txt"'])
+
+    def test_tdd_uses_complete_output_but_stores_only_tails(self):
+        self._unit_fixture(test=self.UNIT_TEST)
+        self._implement_value(2)
+        argv = [sys.executable, "-B", "-c", dedent("""\
+            import sys
+            from src.app import value
+            red = value() == 1
+            if red:
+                print('FAILED tests/test_app.py::test_value[one case] - AssertionError')
+                print('1 failed in 0.1s')
+            else:
+                print('Ran 1 test', file=sys.stderr)
+                print('OK', file=sys.stderr)
+            for stream in (sys.stdout, sys.stderr):
+                print('noise' * 250000, file=stream)
+                print('last line', file=stream)
+            sys.exit(int(red))
+        """)]
+        summary = self._implement("--tdd", "--tdd-test-path", "tests/**",
+                                  "--verify-cmd", json.dumps(argv), real_child=False)
+        proof = summary["verification"]
+        self.assert_fields(proof, red_ok=True, green_ok=True)
+        self.assertEqual(proof["red"]["outcome"]["failed_tests"], ["tests/test_app.py::test_value[one case]"])
+        self.assertEqual(proof["green"]["outcome"]["collected"], 1)
+        for stage in ("red", "green"):
+            for stream in ("stdout_tail", "stderr_tail"):
+                self.assertEqual(proof[stage][stream], "last line\n")
 
     def test_tdd_skipped_green_requires_opt_in(self):
         self._unit_fixture(test=self.UNIT_TEST)
@@ -374,6 +407,71 @@ class AppTests(unittest.TestCase):
 
 
 class VerificationUnitTests(CodexTestCase):
+    def test_verification_tail_redacts_folded_auth_schemes(self):
+        for scheme in ("Basic", "Bearer"):
+            with self.subTest(scheme=scheme):
+                output = f"Authorization: {scheme}\n  SYNTHVALUE\nnext line"
+                self.assertEqual(verify._read_tail(io.BytesIO(output.encode())),
+                                 "Authorization: [REDACTED]\nnext line")
+
+    def test_tdd_green_needs_terminal_success_and_ignores_logged_exception_names(self):
+        for output, green in (
+            ("ImportError ModuleNotFoundError SyntaxError\n1 passed in 1s", True),
+            ("collected 4 items / 4 deselected / 0 selected", False),
+            ("4 deselected in 0.1s", False), ("collected 4 items", False),
+            ("collected 4 items\n1 passed, 3 deselected", True),
+            ("4 deselected / 1 selected\n1 passed", True),
+            ("collected 4 items\n0 passed", False), ("2 skipped", True),
+            ("collected 4 items / 0 selected\n1 skipped", False),
+        ):
+            with self.subTest(output=output):
+                outcome = verify.analyze_test_outcome(0, output, "", allow_skips=True)
+                self.assertIs(outcome["green_valid"], green)
+        for marker in ("ERROR collecting tests", "unittest.loader._FailedTest", "Failed to import test module:",
+                       "collected 0 items", "Ran 0 tests", "no tests ran", "0 selected"):
+            outcome = verify.analyze_test_outcome(0, marker, "Ran 1 test\nOK")
+            self.assert_fields(outcome, collection_error=True, green_valid=False)
+        outcome = verify.analyze_test_outcome(1, "", "FAIL: test_value (AppTests)\nRan 1 test\nFAILED (failures=1)")
+        self.assert_fields(outcome, red_valid=True, failed_tests=["test_value"])
+
+    def test_tdd_multi_suite_empty_runs_and_swallowed_import_errors(self):
+        for marker in ("Traceback (most recent call last):\n  File \"suite.py\", line 1\nModuleNotFoundError: lib",
+                       "ImportError: fixture", "SyntaxError: fixture", "4 deselected / 0 selected",
+                       "no tests ran", "Ran 0 tests", "0 tests collected", "0 tests ran",
+                       "collected 0 items", "4 deselected in 0.1s",
+                       "collected 4 items / 4 deselected"):
+            with self.subTest(marker=marker):
+                outcome = verify.analyze_test_outcome(0, "1 passed\n" + marker, "")
+                self.assert_fields(outcome, collection_error=True, green_valid=False)
+        output = ("collected 12 items\ntest_invalid_syntaxerror_message PASSED\n"
+                  "INFO: checked ImportError handling\n0 tests failed\n12 passed")
+        self.assert_fields(verify.analyze_test_outcome(0, output, ""), collected=12, green_valid=True,
+                           collection_error=False)
+
+    def test_tdd_detects_failures_after_progress_overwrites(self):
+        for progress in ("loading...", "x" * 65535):
+            output = f"1 passed\n{progress}\r1 failed in 0.03s\r\n"
+            for source in (output, io.BytesIO(output.encode())):
+                with self.subTest(length=len(progress), source=type(source).__name__):
+                    outcome = verify.analyze_test_outcome(0, source, "")
+                    self.assert_fields(outcome, failed=1, green_valid=False)
+
+    def test_tdd_streams_bounded_reads_and_caps_failure_ids(self):
+        class BoundedStream(io.BytesIO):
+            def read(self, size=-1):
+                raise AssertionError("analysis should scan bounded lines")
+
+            def readline(self, size=-1):
+                if not 0 < size <= 65536:
+                    raise AssertionError("unbounded verification read")
+                return super().readline(size)
+
+        output = ("1 failed\n" + "".join(f"FAILED test.py::test_{i}\n" for i in range(205))
+                  + "x" * 1_100_000 + "\n1 passed\n")
+        result = verify.analyze_test_outcome(0, BoundedStream(output.encode()), "")
+        self.assert_fields(result, green_valid=False, failed=1, failed_tests_overflow=5)
+        self.assertEqual(result["failed_tests"], [f"test.py::test_{i}" for i in range(200)])
+
     def test_tdd_outcome_rejects_contradictory_exit_codes_and_accumulates_failures(self):
         from codex_orch.verify import analyze_test_outcome
 
